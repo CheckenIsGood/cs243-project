@@ -1,0 +1,39 @@
+\begin{thebibliography}{4}
+\providecommand{\natexlab}[1]{#1}
+\providecommand{\url}[1]{\texttt{#1}}
+\expandafter\ifx\csname urlstyle\endcsname\relax
+  \providecommand{\doi}[1]{doi: #1}\else
+  \providecommand{\doi}{doi: \begingroup \urlstyle{rm}\Url}\fi
+
+\bibitem[Kwon et~al.(2023)Kwon, Li, Zhuang, Sheng, Zheng, Yu, Gonzalez, Zhang,
+  and Stoica]{kwon2023vllm}
+Kwon, W., Li, Z., Zhuang, S., Sheng, Y., Zheng, L., Yu, C.~H., Gonzalez, J.~E.,
+  Zhang, H., and Stoica, I.
+\newblock Efficient memory management for large language model serving with
+  {PagedAttention}.
+\newblock In \emph{Proceedings of the 29th Symposium on Operating Systems
+  Principles (SOSP)}, 2023.
+
+\bibitem[Li et~al.(2025)Li, Mang, He, Zhang, Mao, Chen, Cheung, Gonzalez, and
+  Stoica]{li2025continuum}
+Li, H., Mang, Q., He, R., Zhang, Q., Mao, H., Chen, X., Cheung, A., Gonzalez,
+  J., and Stoica, I.
+\newblock Continuum: Efficient and robust multi-turn {LLM} agent scheduling
+  with {KV} cache time-to-live.
+\newblock \emph{arXiv preprint arXiv:2511.02230}, 2025.
+
+\bibitem[Luo et~al.(2025)Luo, Shi, Cai, Zhang, Wong, Wang, Wang, Huang, Chen,
+  Gonzalez, and Stoica]{luo2025autellix}
+Luo, M., Shi, X., Cai, C., Zhang, T., Wong, J., Wang, Y., Wang, C., Huang, Y.,
+  Chen, Z., Gonzalez, J.~E., and Stoica, I.
+\newblock Autellix: An efficient serving engine for {LLM} agents as general
+  programs.
+\newblock \emph{arXiv preprint arXiv:2502.13965}, 2025.
+
+\bibitem[Shahout et~al.(2024)Shahout, Liang, Xin, Lao, Cui, Yu, and
+  Mitzenmacher]{shahout2024lamps}
+Shahout, R., Liang, C., Xin, S., Lao, Q., Cui, Y., Yu, M., and Mitzenmacher, M.
+\newblock Fast inference for augmented large language models.
+\newblock \emph{arXiv preprint arXiv:2410.18248}, 2024.
+
+\end{thebibliography}

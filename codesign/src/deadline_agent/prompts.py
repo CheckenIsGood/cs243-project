@@ -31,10 +31,13 @@ FINAL_SCHEMA = {
 TOOL_DESCRIPTION = "search(query): returns the top passages from a small document collection, with source ids."
 
 
-def plan_messages(question: str, max_queries: int) -> list[dict[str, str]]:
+def plan_messages(question: str, max_queries: int, adaptive: bool = False) -> list[dict[str, str]]:
+    """adaptive: the planner decides how many searches the question needs (1 to max_queries)."""
+    howmany = (f"only as many short, distinct search queries as the question needs (between 1 and {max_queries})"
+               if adaptive else f"at most {max_queries} short, distinct search queries")
     return [
         {"role": "system", "content": "You plan searches for a question-answering agent. "
-         f"Return JSON {{\"queries\": [...]}} with at most {max_queries} short, distinct search queries, "
+         f"Return JSON {{\"queries\": [...]}} with {howmany}, "
          "most useful first. Tool: " + TOOL_DESCRIPTION},
         {"role": "user", "content": f"Question: {question}"},
     ]
@@ -46,6 +49,18 @@ def raw_block(call_id: str, query: str, text: str) -> str:
 
 FINAL_SYSTEM = ("Answer the question using the evidence. Return JSON "
                 "{\"answer\": ...} where answer is a short span (an entity, date, number, or yes/no).")
+
+
+REPORT_SYSTEM = ("Write a detailed report on the question using the evidence: background on every entity involved, "
+                 "what each passage says, how the passages connect, and the answer with its justification. "
+                 "Write several paragraphs of plain text.")
+
+
+def report_messages(question: str, entries: list[str]) -> list[dict[str, str]]:
+    """Final call of a "report" agent (long output). Same user content as evidence_log_messages."""
+    body = "".join(e + "\n\n" for e in entries)
+    return [{"role": "system", "content": REPORT_SYSTEM},
+            {"role": "user", "content": f"Question: {question}\n\nEvidence:\n\n{body}"}]
 
 
 def evidence_log_messages(question: str, entries: list[str]) -> list[dict[str, str]]:

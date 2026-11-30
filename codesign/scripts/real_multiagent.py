@@ -13,6 +13,7 @@ Two uses:
 import argparse
 import asyncio
 import csv
+import dataclasses
 import json
 import time
 from pathlib import Path
@@ -41,6 +42,18 @@ PRESETS = {
                      distractors=90, slack=[1000.0, 1000.0], isolated_fanout=15.0, isolated_orchestrator=15.0,
                      final_prompt_tokens=8200),
 }
+# self-terminating agents (docs/experiment_plan.md Section 8.3, P1): the same mix, but each agent decides its own
+# length up to a cap of 8 (ReAct writes DONE; the fan-out planner picks 1-8 searches). Results record n_tools.
+PRESETS["adaptive"] = dict(PRESETS["codesign"], width={"fanout": [8], "react": [8]}, adaptive=True)
+# length replay (Section 8.3, P3 v2): the adaptive workload, but each task makes exactly the number of searches it
+# made in a reference run of the same seed (<replay>/s<seed>/tasks_*_<replay_cfg>.csv), so every config does the
+# same work; the "oracle" rule is told that number.
+PRESETS["replay"] = dict(PRESETS["adaptive"], replay="results/p3/kv1000", replay_cfg="C0a")
+# long outputs (docs/experiment_plan.md Section 8.6): the co-design mix plus "report" agents (plan, 2 or 4 searches,
+# then a report of exactly report_out tokens). Their GPU work is small but they hold their KV for the whole long
+# decode, so ranking by GPU work alone (C8) and ranking by Z' (C0b, with the memory-time terms) disagree.
+PRESETS["longout"] = dict(PRESETS["codesign"], shapes=["fanout", "react", "report"],
+                          width={"fanout": [2, 4, 8], "react": [2, 4, 6], "report": [2, 4]}, report_out=768)
 PRELOAD_MODES = {"off": False, "on": True, "low": "low", "jit": "jit", "chain": "chain", "ctrl": "ctrl"}
 
 
@@ -77,6 +90,18 @@ async def server_kv_tokens(base_url) -> int | None:
     return None
 
 
+def replay_lengths(wl, d: Path, ref: str):
+    """Set forced_n on every task from the reference run's n_tools (at least 1 search)."""
+    files = sorted(d.glob(f"tasks_*_{ref}.csv"))
+    if not files:
+        raise SystemExit(f"length replay: no reference run tasks_*_{ref}.csv in {d}")
+    n = {r["task_id"]: max(1, int(r["n_tools"])) for r in csv.DictReader(files[0].open())}
+    missing = [x.task_id for x in wl if x.task_id not in n]
+    if missing:
+        raise SystemExit(f"length replay: {len(missing)} tasks missing from {files[0]}, e.g. {missing[:3]}")
+    return [dataclasses.replace(x, forced_n=n[x.task_id]) for x in wl]
+
+
 async def one_run(tasks, policy, rate, cfg, seed, a, c, base_url, model, delay, preload, kv_tokens=None, ctrl_out=None,
                   rule=None, ttl_q=0.0, alpha=1.14e-4, kappa=0.0):
     async with httpx.AsyncClient(base_url=base_url, timeout=30) as cl:
@@ -93,17 +118,20 @@ async def one_run(tasks, policy, rate, cfg, seed, a, c, base_url, model, delay, 
     layer = ServingLayer(policy, est, slowdown=lambda: (a + c * be.inflight) / (a + c))
     if rule is not None:  # co-design client: priority rule + vllm_xargs for codesign.vllm_sched
         M = kv_tokens or await server_kv_tokens(base_url)
-        e = ShapeEst(result_tokens=cfg["result_cap"])
+        e = ShapeEst(result_tokens=cfg["result_cap"], report_out=cfg.get("report_out", 768))
         widths = cfg["width"] if isinstance(cfg["width"], dict) else {s: [cfg["width"]] for s in cfg["shapes"]}
         L_max = max(rho + q + X for s in cfg["shapes"] for w in widths[s] for rho, q, X in task_nodes(s, w, e))
         layer = CodesignLayer(rule, Calib(a, c, alpha), e, M, L_max,
                               ttl=delay_quantile(delay, ttl_q) if ttl_q > 0 else 0.0, kappa=kappa)
     wl = make_workload(tasks, rate, cfg["duration"], seed, shapes=tuple(cfg["shapes"]), width=cfg["width"],
                        slack=tuple(cfg["slack"]),
-                       isolated={"fanout": cfg["isolated_fanout"], "orchestrator": cfg["isolated_orchestrator"]})
+                       isolated={"fanout": cfg["isolated_fanout"], "orchestrator": cfg["isolated_orchestrator"]},
+                       adaptive=cfg.get("adaptive", False))
+    if cfg.get("replay"):
+        wl = replay_lengths(wl, Path(cfg["replay"]) / f"s{seed}", cfg.get("replay_cfg", "C0a"))
     t0 = time.perf_counter()
     res = await serve(wl, be, layer, delay, seed=1, preload=preload, inline_tools=False, top_k=cfg["top_k"],
-                      result_cap=cfg["result_cap"], controller=controller)
+                      result_cap=cfg["result_cap"], controller=controller, report_out=cfg.get("report_out", 768))
     wall = time.perf_counter() - t0
     if controller is not None and ctrl_out is not None:
         Path(ctrl_out).write_text(json.dumps(controller.summary(), indent=1))
@@ -163,7 +191,8 @@ def main():
                 res, wall = asyncio.run(one_run(tasks, "fcfs" if rule else pol, rate, cfg, a.seed, prof["a"],
                                                 prof["c"], a.base_url, a.model, delay, PRELOAD_MODES[pm], a.kv_tokens,
                                                 out / f"ctrl_r{rate:g}_{pol}.json", rule=rule,
-                                                ttl_q=a.ttl_quantile, kappa=a.age_kappa))
+                                                ttl_q=a.ttl_quantile, kappa=a.age_kappa,
+                                                alpha=prof.get("alpha", 1.14e-4)))
                 rows = []
                 for r in res:
                     g = gold[r.task_id.split("#")[0]]

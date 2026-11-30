@@ -15,7 +15,7 @@ Verdict for A vs B (A is the row):
   none           no significant difference at any p
   (and the mirror images when B is the faster one)
 
-Usage: python scripts/dominance.py results/sweep out.json [--boot 1500]
+Usage: python scripts/dominance.py results/sweep out.json [--boot 1500] [--configs sweep_a | C0a C0b ...]
 """
 
 from __future__ import annotations
@@ -29,7 +29,8 @@ from pathlib import Path
 
 import numpy as np
 
-CONFIGS = ["C0a", "C0b", "C1", "C2", "C3", "C5", "C6", "C7"]
+CONFIGS = ["C0a", "C0b", "C1", "C2", "C3", "C5", "C6", "C7"]  # midterm sweep; --configs for others
+SWEEP_A = ["C0a", "C0b", "C1", "C1s", "C2s", "C2ps", "C8", "C9", "A1", "A2", "A4", "A8"]  # results/sweep_a
 P = np.round(np.arange(0.10, 0.9001, 0.05), 2)
 CLASSES = ["all", "fanout", "react", "fanout-2", "fanout-4", "fanout-8", "react-2", "react-4", "react-6"]
 
@@ -115,7 +116,11 @@ def main():
     ap.add_argument("root")
     ap.add_argument("out")
     ap.add_argument("--boot", type=int, default=1500)
+    ap.add_argument("--configs", nargs="+", default=None,
+                    help="configs to compare (default: the midterm set); 'sweep_a' selects the Sweep A set")
     a = ap.parse_args()
+    if a.configs:
+        CONFIGS[:] = SWEEP_A if a.configs == ["sweep_a"] else a.configs
     lat, cls = load(Path(a.root))
     rng = np.random.default_rng(0)
     kvs = sorted({k for k, _, _ in lat}, key=lambda s: (s == "kvfull", int(s[2:]) if s[2:].isdigit() else 0))

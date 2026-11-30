@@ -46,6 +46,14 @@ class PTask:
     w: F
     nodes: tuple  # tuple[PNode, ...] (a chain)
     lags: tuple = ()  # tuple[Dist, ...], len = len(nodes) - 1 (lag between node i and i+1)
+    # random number of nodes (self-terminating agents, experiment_plan Section 8.3 P4): stop[i] = P(the task ends
+    # after node i | node i done), i < len(nodes) - 1, revealed when node i ends and independent of everything else.
+    # () = never stops early: the fixed chain. A realization marks unexecuted nodes with N = 0.
+    stop: tuple = ()
+
+
+def _stop(T: PTask, i: int) -> F:
+    return F(T.stop[i]) if i < len(T.stop) else F(0)
 
 
 def _haz(d: Dist, e: int) -> F:
@@ -73,8 +81,14 @@ def transitions(T: PTask, s):
     h = _haz(nd.law, k + 1)
     out = []
     if h:
-        nxt = DONE if i == len(T.nodes) - 1 else _node_start(T, i + 1, k + 1)
-        out.append((h, nd.unit, nxt))
+        if i == len(T.nodes) - 1:
+            out.append((h, nd.unit, DONE))
+        else:
+            q = _stop(T, i)
+            if q:
+                out.append((h * q, nd.unit, DONE))
+            if q != 1:
+                out.append((h * (1 - q), nd.unit, _node_start(T, i + 1, k + 1)))
     if h != 1:
         out.append((1 - h, nd.unit, (i, k + 1, px)))
     return out
@@ -150,7 +164,8 @@ def realized_path(T: PTask, Ns: Sequence[int]):
         else:
             wk = T.nodes[i].unit
             if k + 1 == Ns[i]:
-                nx = DONE if i == len(T.nodes) - 1 else _node_start(T, i + 1, k + 1)
+                last = i == len(T.nodes) - 1 or Ns[i + 1] == 0  # Ns[i+1] = 0: the task stopped after node i
+                nx = DONE if last else _node_start(T, i + 1, k + 1)
             else:
                 nx = (i, k + 1, px)
         steps.append((s, wk, nx))
@@ -182,17 +197,34 @@ def wsept_index(T: PTask, s) -> F:
 def expected_work(T: PTask) -> F:
     tot = F(0)
     pxs = {0: F(1)}
-    for nd in T.nodes:
+    reach = F(1)  # P(node i runs)
+    for i, nd in enumerate(T.nodes):
         En = mean(nd.law)
-        tot += nd.lump + nd.unit * En + nd.ctx * sum(px * p for px, p in pxs.items())
+        tot += reach * (nd.lump + nd.unit * En + nd.ctx * sum(px * p for px, p in pxs.items()))
         pxs = {v: p for v, p in nd.law}
+        reach *= 1 - _stop(T, i)
     return tot
+
+
+def _k_law(T: PTask):
+    """Law of the number of executed nodes K."""
+    out, reach = [], F(1)
+    for i in range(len(T.nodes) - 1):
+        q = _stop(T, i)
+        if reach * q:
+            out.append((i + 1, reach * q))
+        reach *= 1 - q
+    if reach:
+        out.append((len(T.nodes), reach))
+    return out
 
 
 def p_realizations(tasks: Sequence[PTask]):
     """Joint realizations (prob, Ns[t], lags[t]) of unit counts and lags (all independent)."""
     slots = []
     for t, T in enumerate(tasks):
+        if T.stop:
+            slots.append(("k", t, 0, _k_law(T)))
         for i, nd in enumerate(T.nodes):
             slots.append(("n", t, i, nd.law))
         for i, d in enumerate(T.lags):
@@ -201,9 +233,16 @@ def p_realizations(tasks: Sequence[PTask]):
         prob = F(1)
         Ns = [[None] * len(T.nodes) for T in tasks]
         Ds = [[None] * len(T.lags) for T in tasks]
+        Ks = [len(T.nodes) for T in tasks]
         for s, (v, p) in zip(slots, combo):
             prob *= p
-            (Ns if s[0] == "n" else Ds)[s[1]][s[2]] = int(v) if s[0] == "n" else v
+            if s[0] == "k":
+                Ks[s[1]] = v
+            else:
+                (Ns if s[0] == "n" else Ds)[s[1]][s[2]] = int(v) if s[0] == "n" else v
+        for t, k in enumerate(Ks):  # nodes after the stop are not executed (N = 0); their laws marginalize out
+            for i in range(k, len(tasks[t].nodes)):
+                Ns[t][i] = 0
         yield prob, Ns, Ds
 
 
@@ -254,12 +293,13 @@ def single_machine_opt(tasks: Sequence[PTask]) -> F:
 
 
 # ======================================================================== 3. machine model with lags (Thm G)
-def machine_ptask(r, w, sizes: Sequence[Dist], lags: Sequence[Dist]) -> PTask:
-    return PTask(F(r), F(w), tuple(PNode(F(0), F(1), d) for d in sizes), tuple(lags))
+def machine_ptask(r, w, sizes: Sequence[Dist], lags: Sequence[Dist], stop: Sequence = ()) -> PTask:
+    return PTask(F(r), F(w), tuple(PNode(F(0), F(1), d) for d in sizes), tuple(lags), tuple(F(q) for q in stop))
 
 
 def to_mtask(T: PTask) -> MTask:
     assert all(nd.lump == 0 and nd.unit == 1 and nd.ctx == 0 for nd in T.nodes)
+    assert not any(T.stop), "MTask has no random node count"
     return MTask(T.r, T.w, tuple(nd.law for nd in T.nodes), tuple((i, i + 1, d) for i, d in enumerate(T.lags)))
 
 
@@ -306,7 +346,8 @@ def sim_gittins_machines(tasks: Sequence[PTask], Ns, Ds, m: int, index=gittins):
 
 def chain_cp(T: PTask, Ns, Ds) -> F:
     """Machine model: critical path = total realized work + total realized lags (chain)."""
-    return sum(F(n) * nd.unit + nd.lump for n, nd in zip(Ns, T.nodes)) + sum(Ds)
+    k = sum(1 for n in Ns if n > 0)  # executed nodes (a prefix of the chain)
+    return sum(F(n) * nd.unit + nd.lump for n, nd in zip(Ns[:k], T.nodes)) + sum(Ds[: k - 1])
 
 
 def v_matrix(tasks, Q):
@@ -347,7 +388,7 @@ def lb_cp_p(tasks) -> F:
 
 
 def strip_release_and_lags(tasks):
-    return [PTask(F(0), T.w, T.nodes, tuple(det(0) for _ in T.lags)) for T in tasks]
+    return [PTask(F(0), T.w, T.nodes, tuple(det(0) for _ in T.lags), T.stop) for T in tasks]
 
 
 # ======================================================================== 4. hybrid engine, random X (Thm H)

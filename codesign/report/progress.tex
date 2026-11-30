@@ -1,0 +1,490 @@
+\documentclass{article}
+\usepackage[T1]{fontenc}
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage[accepted]{icml2025}
+\newcommand{\OPT}{\mathrm{OPT}}
+\newcommand{\sig}{$^{*}$}
+\icmltitlerunning{Scheduling LLM Agents under KV-Cache Pressure (Progress Report, Nov 30)}
+
+\raggedbottom
+\begin{document}
+\twocolumn[
+\icmltitle{Scheduling LLM Agents under KV-Cache Pressure:\\Progress since the Midterm (internal, Nov 30)}
+\begin{icmlauthorlist}
+\icmlauthor{Stephen Gwon}{h}
+\icmlauthor{Eric Sui}{h}
+\icmlauthor{Jonathan Wu}{h}
+\end{icmlauthorlist}
+\icmlaffiliation{h}{Harvard University, CS 243 (Fall 2026). Internal progress report for the group; not
+submitted. The midterm report is report/main.tex}
+\icmlcorrespondingauthor{Stephen Gwon}{stephengwon@gmail.com}
+\icmlkeywords{LLM serving, agents, scheduling, KV cache}
+\vskip 0.3in
+]
+\printAffiliationsAndNotice{}
+
+\begin{abstract}
+This report records everything done after the midterm report (Nov 8), so that the whole group has the same
+picture before the presentation (Dec 1--3) and the final report (Dec 16). Every item promised in the midterm's
+``Remaining Challenges and Plan'' is now done or explicitly dropped (Table~\ref{tab:status}). The main new
+results are as follows.
+(1)~On the midterm workload, the index's gain comes from size-aware task ordering; its memory and kick terms add
+almost nothing there, because outputs are short.
+(2)~When some agents write long outputs, the memory terms matter: $Z'$ beats a GPU-work-only ranking by
+17.3\,s per task.
+(3)~With CPU KV offloading, the preemptive admission rule of Theorem~D becomes the best configuration (48.2\,s vs
+87.1\,s for vLLM, $-45\%$). This reverses the midterm's main negative result.
+(4)~For agents that decide their own length, a learned predictor of remaining $Z'$ recovers 83\% of an oracle's
+gain and beats an Autellix-like scheduler by 8.1\,s; the gain grows with load.
+(5)~Aging now has a theorem (no starvation, and Theorem~D plus an excess term that shrinks like $1/\gamma$) and
+a matching lower bound. Measured runs are 1.5--1.8$\times$ the lower bound on $\OPT$ in Theorem~D's
+objective; the proven constants are 51 and 147.
+(6)~Our rules do not win everywhere, and the figures show where they lose: long tasks (six-turn ReAct under $Z'$,
+report tasks under Theorem~D admission, 3--8-search ReAct under the predictor) finish later than under FCFS, and
+Autellix-like beats our predictor on short ReAct tasks, where it matches or beats even the oracle.
+\end{abstract}
+
+\section{Status of the midterm promises}
+\label{sec:status}
+
+\begin{table}[t]
+\caption{Midterm promises (report/main.tex, Section~4) and their status on Nov 30. $^{*}$: 95\% confidence
+interval excludes 0.}
+\label{tab:status}
+\centering
+\footnotesize
+\begin{tabular}{@{}p{0.46\columnwidth}p{0.46\columnwidth}@{}}
+\toprule
+Promise & Status \\
+\midrule
+1. Isolate the index (simpler rankings on stock admission) & Done (Sec.~\ref{sec:sweepa}) \\
+2. Aging $r_J + \gamma Z'_J/w_J$; pick $\gamma$ & Done; $\gamma=8$ (Sec.~\ref{sec:sweepa}) \\
+2. Extend the theorem to aging & Done (Sec.~\ref{sec:theory}) \\
+3a. Swap KV to CPU instead of recomputing & Done with vLLM's CPU offload (Sec.~\ref{sec:longout}) \\
+3b. Evict kept KV by value, not LRU & Dropped (Sec.~\ref{sec:open}) \\
+3c. Price memory online & Dropped (Sec.~\ref{sec:open}) \\
+3. Admission rule without preemption, constant factor & Not attempted \\
+4. More memory sizes & Done: 16k/24k/30k/full; 12.8k \\
+4. More arrival rates & Done: 1.0/1.5/2.0 tasks/s (Sec.~\ref{sec:rates}) \\
+4. Longer contexts and outputs & Done (Sec.~\ref{sec:longout}) \\
+4. Ratio to the lower bound on $\OPT$ & Done (Sec.~\ref{sec:opt}) \\
+4. Larger model & Dropped: GPU budget \\
+\midrule
+New: agents that choose their own length & Done (Sec.~\ref{sec:pred}) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Setup (unchanged unless stated).} Qwen3-8B in bf16 on NVIDIA A40 GPUs, one vLLM~0.32 server per GPU,
+the same model snapshot as the midterm, on RunPod (2$\times$A40 pods). Multi-hop HotpotQA agents with a search
+tool and random tool delays. KV cache capped at 1000 blocks (16k tokens) unless stated. A \emph{seed} fixes
+arrivals, task mix and tool delays, so configurations are compared task by task. We report seconds saved per
+task, paired by (seed, task), with a 95\% bootstrap confidence interval over seeds; $^{*}$ marks intervals that
+exclude 0. Since batch~2, the two GPUs swap configurations on odd seeds, so GPU position is balanced.
+
+\textbf{How to read the figures.} Every figure is computed from the raw per-task logs, and every plotted number
+is saved next to the figures (Appendix~\ref{app:files}). Every task of every run is included, and the task classes where
+our rules lose are drawn next to the ones where they win. A dot is the mean seconds saved per task against vLLM
+FCFS on the same tasks (right of 0: faster); its bar is the 95\% confidence interval; $^{*}$ marks intervals that
+exclude 0. Where the mean could hide a tail, the full distribution is shown too. Runs on different hosts or with
+different seed counts are labelled.
+
+\textbf{Configurations.} All are switches in the same code (\texttt{scripts/cd\_configs.json}).
+\emph{Stock admission} means vLLM's own priority scheduler, which never preempts a running request to admit a
+waiting one; the midterm's ``Ours'' (C0b) is $Z'$ on stock admission. \emph{Theorem~D admission} (C3) is our
+scheduler plug-in: the longest priority prefix that fits, with kicks of lower-priority running requests.
+Appendix~\ref{app:configs} lists every configuration.
+
+\section{What the index contributes (Sweep A)}
+\label{sec:sweepa}
+
+Sweep A reruns the midterm workload (fixed-structure agents, 1 task/s, 16k tokens, seeds 2--8, 653 tasks per
+configuration) with simpler rankings, all on stock admission so that no baseline is handicapped by kicks
+(Table~\ref{tab:sweepa}, Figure~\ref{fig:sweepa}).
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.95\textwidth]{figs/sweep_a.pdf}
+\vspace{-2mm}
+\caption{Sweep A (midterm workload, 16k tokens, 1 task/s, 7 seeds), all rules on stock admission. Seconds saved
+per task vs vLLM FCFS with 95\% CIs. (a) All 653 tasks. (b) The 114 six-turn ReAct tasks only: $Z'$ and its
+ablations make them 9--14\,s \emph{slower} than FCFS; aging with $\gamma\le 2$ makes them faster, $\gamma = 4$--8
+roughly matches FCFS. Blue: $Z'$ and aging; light blue: ablations of $Z'$; gray: baselines.}
+\label{fig:sweepa}
+\end{figure*} Same-host baselines reproduce the midterm (vLLM 50.8\,s vs 50.3\,s; $Z'$ 40.2\,s vs
+40.6\,s).
+
+\begin{table}[t]
+\caption{Sweep A: midterm workload, 16k tokens, 7 seeds, 653 tasks per configuration, all on stock admission.
+Saved: seconds per task vs vLLM FCFS (C0a) and vs $Z'$ (C0b).}
+\label{tab:sweepa}
+\centering
+\footnotesize
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Config. & Mean / p90 (s) & vs C0a & vs C0b \\
+\midrule
+vLLM FCFS (C0a) & 50.8 / 102.1 & -- & $-10.6$\sig \\
+\textbf{$Z'$ (C0b)} & 40.2 / 104.0 & $+10.6$\sig & -- \\
+$Z'$ w/o kick term (C9) & 40.1 / 105.3 & $+10.7$\sig & $+0.1$ \\
+GPU work only (C8) & 41.3 / 107.1 & $+9.6$\sig & $-1.1$\sig \\
+Continuum-like (C1) & 53.9 / 96.0 & $-3.1$\sig & $-13.8$\sig \\
+Task FCFS (C1s) & 52.3 / 91.4 & $-1.5$ & $-12.2$\sig \\
+Autellix-like (C2s) & 53.7 / 123.0 & $-2.9$ & $-13.5$\sig \\
+LAMPS-like (C2ps) & 58.9 / 128.4 & $-8.0$\sig & $-18.7$\sig \\
+Aging $\gamma=1$ (A1) & 49.6 / 90.2 & $+1.2$ & $-9.4$\sig \\
+Aging $\gamma=4$ (A4) & 42.7 / 96.9 & $+8.1$\sig & $-2.5$\sig \\
+\textbf{Aging $\gamma=8$ (A8)} & \textbf{39.2 / 96.4} & $+11.6$\sig & $\mathbf{+1.0}$\sig \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Findings.} (i)~The gain is size-aware task ordering. Ordering by task alone (task FCFS, C1s) gives
+nothing, so Continuum's median gain at the midterm was not due to its order. (ii)~On this workload the memory
+terms are worth about 1\,s (C8 vs C0b) and the kick term nothing (C9 ties C0b). This is expected: stock vLLM never
+kicks, and with outputs of 48--128 tokens the memory-time term tracks context size, which GPU work already
+captures. (iii)~Autellix-like and LAMPS-like rankings, run fairly on stock admission, still lose by 13--19\,s.
+(iv)~\textbf{$Z'$ makes the longest tasks slower:} six-turn ReAct tasks (17\% of tasks) take 9.6\,s
+[4.1, 15.1]\sig longer than under FCFS (Figure~\ref{fig:sweepa}b); Autellix-like is worse still ($-20.0$\,s\sig).
+(v)~Aging is a trade-off curve: $\gamma=1$--2 makes six-turn ReAct tasks 12--13\,s faster than FCFS but costs
+5--9\,s of overall mean; $\gamma=8$ beats plain $Z'$ on both mean ($+1.0$\,s\sig) and p90 (96.4 vs 104.0\,s) and
+brings six-turn ReAct tasks back to FCFS ($-0.9$\,s, CI includes 0), not ahead of it.
+
+\textbf{A tighter memory cap does not change this.} At 800 blocks (12.8k tokens; 5 seeds, 465 tasks), $Z'$ beats
+FCFS by 13.1\,s\sig (more than at 16k), but GPU work only and the no-kick variant are within 0.7\,s of $Z'$
+(CIs include 0). vLLM preempts only 7--15 times per configuration over 5 runs, because the smallest cap vLLM
+accepts must hold one 12{,}288-token sequence, so memory never really binds. Section~\ref{sec:longout} builds a
+workload where it does.
+
+\section{Agents that choose their own length}
+\label{sec:pred}
+
+$Z'$ assumes the client is told each task's structure and token counts. This is its weakest assumption: in the
+midterm workload a ReAct agent ran exactly its preset number of turns. We made agents \emph{self-terminating}
+(ReAct stops when the model answers, up to 8 searches; the fan-out planner picks 1--8 searches) and replaced the
+told structure with a predictor.
+
+\textbf{Rules} (\texttt{src/codesign/client.py}; the vLLM plug-in is unchanged, because the client already sends a
+priority with every call). Per agent type, the client learns the distribution of the number of searches $N$
+online from finished tasks, and recomputes the priority at every model call from the task's progress.
+\emph{Pz}: expected remaining $Z'$. \emph{Pg}: Gittins index, the minimum over $j$ of the expected $Z'$ of the next
+$j$ calls divided by the probability of finishing within them (the policy our stochastic theory covers).
+\emph{Po}: oracle, told the true $N$. \emph{Cap index} (C0b here): $Z'$ computed as if every task ran 8 searches.
+
+\textbf{Length replay.} Greedy decoding is not batch-invariant, so about 10\% of ReAct tasks take a different
+number of searches from run to run, which shifts run means by several seconds near saturation. In
+\emph{replay} mode each task does exactly the number of searches it did in a reference FCFS run, so every
+configuration does identical work.
+
+\begin{table}[t]
+\caption{Self-terminating agents with replayed lengths, 2 tasks/s, 16k tokens, 7 seeds, 1302 tasks per
+configuration.}
+\label{tab:pred}
+\centering
+\footnotesize
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Configuration & Mean (s) & p90 (s) & vs C0a \\
+\midrule
+vLLM FCFS (C0a) & 68.7 & 128.9 & -- \\
+Continuum-like (C1) & 69.7 & 120.9 & $-1.1$ \\
+Cap index (C0b) & 62.7 & 130.3 & $+6.0$\sig \\
+Cap index + aging (A8) & 60.8 & 126.5 & $+7.8$\sig \\
+Autellix-like (C2s) & 59.5 & 133.2 & $+9.2$\sig \\
+Gittins (Pg) & 52.2 & 124.4 & $+16.4$\sig \\
+\textbf{Predictor (Pz)} & \textbf{51.4} & 121.3 & $\mathbf{+17.2}$\sig \\
+Oracle length (Po) & 48.0 & 117.8 & $+20.6$\sig \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.95\textwidth]{figs/pred.pdf}
+\vspace{-2mm}
+\caption{Self-terminating agents with replayed lengths (2 tasks/s, 16k tokens, 7 seeds). Seconds saved per task vs
+vLLM FCFS with 95\% CIs. (a) All 1302 tasks. (b) By the number of searches the task actually made. The predictor's
+gain comes from fan-out tasks and one-search ReAct tasks. On ReAct tasks with 2 searches it gains little, and on
+3--8 searches it is 5\,s slower than FCFS (CI includes 0). Autellix-like beats the predictor on one- and
+two-search ReAct tasks (matching the oracle on one search and beating it on two), but loses on large fan-outs.}
+\label{fig:pred}
+\end{figure*}
+
+\textbf{Findings} (Table~\ref{tab:pred}, Figure~\ref{fig:pred}). (i)~Without the length, $Z'$ loses most of its
+gain: the cap index ranks every ReAct task as an 8-search task. (ii)~The learned predictor recovers 83\% of the
+oracle's gain (17.2 of 20.6\,s) and beats Autellix-like, the strongest length-agnostic baseline, by 8.1\,s
+[4.9, 11.2]\sig, on all 7 seeds. (iii)~\textbf{The gain is not uniform} (Figure~\ref{fig:pred}b). The predictor
+saves 23--28\,s on fan-out tasks and on one-search ReAct tasks, only 4.5\,s on two-search ReAct tasks (CI
+includes 0), and loses 5.0\,s on ReAct tasks with 3--8 searches (CI includes 0). Autellix-like, which favours tasks
+with little service so far, saves 37\,s and 25\,s on one- and two-search ReAct tasks, more than the predictor and
+as much as or more than the oracle (37\,s and 8\,s), but loses 6.6\,s\sig on fan-outs with 4--8 searches. A predictor that cannot tell
+short ReAct tasks apart at release pays for it here; this is where a better predictor or a hybrid with
+least-attained-service could gain. (iv)~Gittins ties the predictor ($+0.8$\,s, CI includes 0). A CPU simulator
+gives the same tie on three length distributions, including a bimodal one that should favour Gittins most.
+So the policy with the guarantee matches the heuristic; we cannot claim it beats it. (v)~Without replay (each
+run picks its own lengths), Autellix-like beats FCFS by 9.1\,s\sig on 7 of 7 seeds. Our CPU simulator, which has
+no prefix caching, had predicted the opposite, so we use the simulator only for orderings between rules that
+do not depend on caching.
+
+\section{Long outputs and swap-based preemption}
+\label{sec:longout}
+
+\textbf{Workload.} The midterm mix plus \emph{report} agents: plan, 2 or 4 searches, then a final report of
+exactly 768 tokens (\texttt{min\_tokens} = \texttt{max\_tokens}, so token counts are known at release, as the
+theory assumes). A report task needs little GPU work, because batched decode is cheap, but holds 2.5--4.5k tokens
+of KV for about 25\,s. GPU work only therefore ranks it ahead of a six-turn ReAct task; $Z'$ ranks it behind.
+0.45 tasks/s, 16k tokens, seeds 2--6, 201 tasks per configuration.
+
+\textbf{CPU offload.} vLLM~0.32 has native CPU KV offloading
+(\texttt{--kv-offloading-backend native --kv-offloading-size 16}). Blocks of preempted or evicted requests are
+kept in CPU memory and loaded back on the next prefix hit instead of being recomputed. This implements promise
+3a without custom engine code, and it works with our scheduler plug-in. ``x'' marks configurations with it.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.92\textwidth]{figs/longout.pdf}
+\vspace{-2mm}
+\caption{Long-output workload (0.45 tasks/s, 16k tokens, 5 seeds, 201 tasks per configuration, one host).
+(a) Seconds saved per task vs vLLM FCFS with 95\% CIs, all tasks. (b) The same, split into the 65 report tasks and
+the 136 other tasks: every rule except GPU work only makes report tasks \emph{slower} than FCFS. (c) Full
+distribution of completion times. C3x finishes 56\% of tasks within 30\,s (FCFS: 10\%), but the curves meet at
+the top: the slowest tasks take about as long under every rule, and C3 without offload has a slightly worse
+p90 than FCFS (155.0 vs 153.6\,s).}
+\label{fig:longout}
+\end{figure*}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.95\textwidth]{figs/rates.pdf}
+\vspace{-2mm}
+\caption{Replay workload, the same tasks spread over time. (a) Mean completion time with 95\% CIs (these CIs are
+for each rule's own mean; the paired comparisons in the text are tighter). (b) 90th percentile, a point
+estimate. Rates 1.0 and 1.5 ran with 4 seeds on host B; rate 2.0 with 7 seeds on host A. At 1.0 tasks/s all rules
+are within 4\,s of each other.}
+\label{fig:rates}
+\end{figure*}
+
+\textbf{Findings} (Figure~\ref{fig:longout}).
+\begin{itemize}
+\item \textbf{The memory terms matter once outputs are long.} $Z'$ beats GPU work only by 17.3\,s
+[8.8, 27.2]\sig: GPU work only starts report tasks early, and they then hold memory for their whole decode and block
+everyone else. This is the evidence Sweep A could not give. The kick term still adds nothing ($Z'$ vs C9:
+$+3.6$\,s, CI includes 0), and Autellix-like is no better than FCFS here.
+\item \textbf{Offloading makes kicks pay off.} At the midterm, Theorem~D's preemptive admission was slower than
+stock admission because a kicked request recomputed its whole context. With offload, C3x beats C3 by
+10.6\,s [7.8, 13.6]\sig, $Z'$ on stock admission by 17.2\,s\sig, and $Z'$ with offload on stock admission by
+12.6\,s\sig. \textbf{C3x is the best configuration on the mean: 48.2\,s vs 87.1\,s for vLLM ($-45\%$; CI of
+the saving 24--58\,s).} The median falls from 80.0 to 25.6\,s, but the p90 only from 153.6 to 132.4\,s, the same
+as $Z'$ on stock admission (Figure~\ref{fig:longout}c). Offload alone on stock admission helps less ($+4.6$\,s, CI
+includes 0).
+\item \textbf{Who pays.} Report tasks are 12.4\,s [0.8, 24.2]\sig slower than under FCFS with C3x, 10.9\,s\sig with
+$Z'$, and 36.7\,s\sig with C3 without offload (Figure~\ref{fig:longout}b); all other tasks are 37--63\,s faster.
+\end{itemize}
+\textbf{Caveats.} One load level and one host; a one-seed pilot at 0.6 tasks/s gave the same order (C3x 57\,s, FCFS
+142\,s). Kicks went up with offload (258 for C3, 384 for C3x, over 5 runs). We did not log CPU cache hits, so
+``a kicked request reloads its KV instead of recomputing it'' is inferred from the speedup, not measured; call it
+``CPU offload'' unless we log the hits. Aging was not run on top of C3x.
+
+\section{Aging on the predictor}
+\label{sec:aging}
+
+Ranking by remaining work pushes long tasks back as they run. The new rule \texttt{zpred\_age} uses the priority
+$r_J + \kappa\cdot(\text{Pz index})$, recomputed at every call; $\kappa=0$ is task FCFS and $\kappa\to\infty$ is Pz.
+On the replay workload (7 seeds, Pz rerun on the same host):
+
+\begin{table}[h]
+\centering
+\footnotesize
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Rule & Mean (s) & p90 (s) & ReAct 3+ (s) & vs Pz \\
+\midrule
+Pz & 49.6 & 118.1 & 128.2 & -- \\
+$\kappa=16$ & 51.5 & \textbf{107.1} & 118.6 & $-1.9$\sig \\
+$\kappa=8$ & 55.3 & 116.3 & 110.3 & $-5.6$\sig \\
+$\kappa=4$ & 58.7 & 110.1 & 96.7 & $-9.1$\sig \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=0.95\columnwidth]{figs/aging_pred.pdf}
+\vspace{-3mm}
+\caption{Aging on the predictor: seconds saved vs Pz on the same host (7 seeds, 1302 tasks), with 95\% CIs. The p90
+column is a single point estimate (no CI). Every $\kappa$ costs mean and helps ReAct tasks with 3--8 searches;
+the p90 effect is not monotone in $\kappa$.}
+\label{fig:agingpred}
+\end{figure}
+
+Figure~\ref{fig:agingpred} shows the trade-off. $\kappa=16$ costs 1.9\,s\sig of mean (11\% of Pz's gain over FCFS),
+makes ReAct tasks with 3--8 searches 9.6\,s\sig faster, and cuts p90 by 11\,s; $\kappa=4$ helps those tasks by
+32\,s\sig but costs 9.1\,s\sig of mean. The p90 does not move monotonically ($\kappa=8$ improves it by only
+1.8\,s), so treat single-run p90 differences as noisy. This run has no FCFS arm, so we compare with Pz only;
+against the FCFS run on the other host, $\kappa=16$ brings these long ReAct tasks below FCFS (118.6 vs 125.8\,s),
+a cross-host comparison. Pz reproduces across hosts (49.6\,s here, 51.4\,s on the earlier host). The aging
+theorem does not cover this rule, because its priority changes after release (Sec.~\ref{sec:open}).
+
+\section{Arrival rates}
+\label{sec:rates}
+
+
+
+The replay workload at 1.0 and 1.5 tasks/s (the same tasks as at 2.0, spread out) shows that scheduling matters in
+proportion to queueing (Figure~\ref{fig:rates}). Pz saves 2.5\,s\sig, 10.0\,s\sig and 17.2\,s\sig per task over
+FCFS at 1.0, 1.5 and 2.0 tasks/s, and its lead over Autellix-like grows from a tie ($-0.6$\,s) to $+3.6$\,s
+(CI includes 0) to $+8.1$\,s\sig. At 1.5 tasks/s, Autellix-like has the worst p90 of all rules (91.5\,s vs 77.1\,s
+for FCFS); Pz has the best non-oracle p90 (69.2\,s). At 2.0 tasks/s the p90s of all four rules are within
+15\,s of each other. Rates 1.0 and 1.5 ran on a different host from 2.0, so compare rules within a rate, not
+across rates.
+
+\section{Distance from the optimum}
+\label{sec:opt}
+
+\texttt{scripts/opt\_ratio.py} compares each run with a lower bound on $\OPT$, computed from the logs: the
+critical-path bound of Theorem~D with expected tool delays, maxed with GPU-time and memory-area load bounds. The
+critical path binds in every seed. Two ratios: \emph{flow} (sum of latencies over the bound) and \emph{objective}
+(Theorem~D's $\sum_J C_J$, release dates included on both sides, which pulls it toward 1).
+
+\begin{table}[h]
+\centering
+\footnotesize
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Workload & FCFS & $Z'$ / Pz & Oracle & Proven \\
+\midrule
+Fixed, 1/s, flow & 4.27 & \textbf{3.38} & -- & \\
+Fixed, 1/s, objective & 1.68 & \textbf{1.50} & -- & 51.4 \\
+Replay, 2/s, flow & 8.37 & \textbf{6.27} & 5.85 & \\
+Replay, 2/s, objective & 2.12 & \textbf{1.80} & 1.74 & 147 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Every measured ratio is 10--80$\times$ below the proven constant (the full Theorem~D constant evaluated on the
+client's token estimates; the midterm's 9.5 was for a simplified form). Most of the remaining gap is the
+bound's looseness, not the schedule's: even the best latency each task gets under any configuration is
+2.6$\times$ its bound, and the logs lack per-call token counts and realized tool delays. Logging those would
+make the bound exact per run.
+
+\section{Theory}
+\label{sec:theory}
+
+\textbf{Aging} (\texttt{docs/aging\_theory.md}; exact machine checks in \texttt{tests/test\_aging\_theory.py}).
+Policy $P$ of Theorem~D with the task order replaced by $\pi_J = r_J + \gamma Z'_J/w_J$.
+\begin{itemize}
+\item \emph{No starvation (Thm AG2).} $C_J \le T_J$ for an explicit $T_J$ computed in release order; the tasks
+that overtake $J$ all arrive in $[r_J, r_J + \gamma Z'_J/w_J]$. In the check, a stream of small tasks delays a
+large one up to 171 time units under the index, and at most 40 under aging with $\gamma=1$, for every stream
+length.
+\item \emph{Aggregate bound (Thm AG4).} $\mathbb{E}[\mathrm{ALG}] \le [1 + \beta_{cp} + 2\lambda +
+\min\{2(\mathbb{E}\Gamma - 1)\lambda,\ \mathbb{E}N/\gamma\}]\,\OPT$, where $\Gamma$ is the largest index ratio
+over inverted pairs and $N$ the largest inverted weight seen by one task. As $\gamma\to\infty$ this is
+Theorem~D. Key change to the proof: the pathwise lemma never used Smith's rule, and the Smith step is replaced
+by a pair argument that turns each inversion's excess into release-date terms.
+\item \emph{Lower bound (Prop AG5).} For every fixed $\gamma$, aging has no constant ratio:
+$\mathrm{ALG}/\OPT \ge (2k+1)/(3(2\gamma+1)) - o(1)$ on a family with backlog $k$. So the excess term in AG4
+cannot be removed, and Theorem~D's bound does not hold verbatim for aging.
+\end{itemize}
+
+\textbf{Random number of nodes.} (Proofs: \texttt{docs/stochastic\_theory\_ext.md} \S2.1.) The Gittins 2-approximation for
+chain tasks (Thm~G) still holds when the number of nodes is random, as for self-terminating agents: a stop
+decision revealed at the end of a node keeps the task a finite-state Markov work process. Checked against an
+exact preemptive dynamic program (worst ratio 1.06). A separating instance shows Gittins $=\OPT=31.5$, expected
+remaining work (Pz) $=33$, and a fixed priority (the cap index) $=36$: updating the priority is what matters, as
+on the GPU.
+
+\section{Open items, dropped items and limitations}
+\label{sec:open}
+
+\textbf{Open (theory).} A guarantee for \texttt{zpred\_age} (priority changes after release); Theorems H/DR (engine
+with KV memory) with a random node count; the guarantee assumes the true length law, while the client learns it
+online; an admission rule without preemption with a constant factor (promise 3, not attempted).
+
+\textbf{Dropped engine changes 3b and 3c.} We judged that (b) evicting kept KV by value and (c) pricing memory
+online were not worth building before the presentation. Keeping KV across tool waits added nothing at the
+midterm; vLLM preempts on its own only a few times per run; and CPU offload already makes an eviction cost a
+reload rather than a recompute. The long-output result changes the case for (c): memory pricing now visibly
+matters, and (c) is priority logic, about an afternoon of code and an hour of GPU time. (b) still looks weak,
+because the long-output gain comes from admission order, not eviction order.
+
+\textbf{Limitations.} One model (Qwen3-8B) on one GPU type (A40); a larger model was dropped for budget. The
+long-output and offload results come from one load level on one host. The predictor is per agent type, not per
+question. Results from the fixed and self-terminating workloads are not comparable with each other (different
+prompts and rates).
+
+\textbf{Next.} (1)~The professor's feedback, on hold until now: a benchmark that breaks assumptions other papers
+make, looped agent tasks, and an LLM-specific factor instead of a sum of terms. (2)~Slides for Dec 1--3.
+(3)~Final report by Dec 16, built from main.tex and this document. Optional GPU runs (about \$4 of credit left):
+aging on top of C3x, CPU cache-hit logging, and (c).
+
+\bibliography{refs}
+\bibliographystyle{icml2025}
+\nocite{li2025continuum,luo2025autellix,shahout2024lamps,kwon2023vllm}
+
+\appendix
+\onecolumn
+\section{Configurations}
+\label{app:configs}
+
+\begin{center}
+\footnotesize
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llll@{}}
+\toprule
+Config & Priority rule & Admission & Notes \\
+\midrule
+C0a & request FCFS & stock & vLLM default \\
+C0b & $Z'$ (\texttt{zprime}) & stock & midterm ``Ours''; on adaptive agents, $Z'$ at the 8-search cap \\
+C1 & task FCFS + KV pinned with TTL & stock & Continuum-like \\
+C1s & task FCFS & stock & Continuum's order without pins \\
+C2s & least attained service (\texttt{plas}) & stock & Autellix-like (the midterm's C2 ran with kicks) \\
+C2ps & memory-time area (\texttt{area}) & stock & LAMPS-like \\
+C8 & GPU work only (\texttt{gpu\_work}) & stock & $Z'$ without the memory terms \\
+C9 & $Z'$ without the kick term (\texttt{zprime\_nokick}) & stock & \\
+A1--A8 & $r_J + \gamma Z'_J/w_J$ (\texttt{zprime\_age}), $\gamma = 1,2,4,8$ & stock & aging \\
+C3 & $Z'$ & Theorem~D (prefix + kicks) & our scheduler plug-in \\
+C3x, C0bx & as C3, C0b & as C3, C0b & plus vLLM native CPU KV offload (16\,GB) \\
+Pz, Pg, Po & expected remaining $Z'$, Gittins, oracle length & stock & adaptive agents \\
+Pa4--Pa16 & $r_J + \kappa\cdot$Pz (\texttt{zpred\_age}), $\kappa = 4,8,16$ & stock & aging on the predictor \\
+\bottomrule
+\end{tabular}}
+\end{center}
+
+\section{Where things are}
+\label{app:files}
+
+\begin{center}
+\footnotesize
+\begin{tabular}{@{}lp{0.5\textwidth}@{}}
+\toprule
+Path & Contents \\
+\midrule
+\texttt{docs/experiment\_plan.md} \S8 & Full log of every decision, run, number and caveat since Nov 24 \\
+\texttt{docs/aging\_theory.md} & Aging theorems AG1--AG5 with proofs \\
+\texttt{docs/stochastic\_theory\_ext.md} & Gittins / random-length extensions, incl.\ random node count (\S2.1) \\
+\texttt{src/codesign/client.py} & All priority rules (index, ablations, aging, predictor, Gittins, oracle) \\
+\texttt{src/codesign/vllm\_sched.py} & vLLM scheduler plug-in (Theorem~D admission, kicks); unchanged since the midterm \\
+\texttt{src/codesign/aging\_theory.py} & Exact checks for the aging theory \\
+\texttt{src/deadline\_agent/} & Agents: self-terminating mode, length replay, report agents \\
+\texttt{scripts/cd\_batch2.sh}, \texttt{cd\_batch3.sh} & GPU batches (run on the pod under nohup) \\
+\texttt{scripts/analyze\_sweep\_a.py}, \texttt{analyze\_p3.py} & Paired bootstrap tables \\
+\texttt{scripts/opt\_ratio.py}, \texttt{sim\_gittins.py} & Ratio to the lower bound on $\OPT$; CPU simulator for Gittins \\
+\texttt{report/make\_progress\_figs.py} & Figures of this report, computed from the raw logs \\
+\texttt{report/figs/progress\_fig\_data.json} & Every number plotted in the figures (means, CIs, task counts) \\
+\texttt{results/} (git-ignored, local only) & Raw logs and tables: \texttt{sweep\_a}, \texttt{sweep\_m}, \texttt{p3}, \texttt{p3r},
+\texttt{p3a}, \texttt{p3r\_rate*}, \texttt{longout}, \texttt{opt\_ratio}, \texttt{sim\_gittins} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{Tests.} The full suite passes (7802 passed before the final theory tests; new test files:
+\texttt{test\_adaptive\_agents}, \texttt{test\_aging\_theory}, \texttt{test\_longout}, \texttt{test\_opt\_ratio},
+\texttt{test\_random\_node\_count}). GPU runs used RunPod 2$\times$A40 pods at \$1.18/h; about \$4 of credit
+remains, and both pods are stopped.
+
+\end{document}

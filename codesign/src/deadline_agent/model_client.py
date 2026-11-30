@@ -62,6 +62,10 @@ class FakeBackend:
             return json.dumps({"queries": queries[:4]})
         if phase == "preload":
             return "{"
+        if phase == "step" and user.endswith("(or DONE):"):  # adaptive ReAct: stop after 1-3 searches
+            question = user.split("\n", 1)[0].removeprefix("Question: ")
+            if user.count('] search("') >= 1 + len(question.split()) % 3:
+                return "DONE"
         # final: a mechanical "answer" — first multi-word capitalized phrase in the evidence
         ev = user.split("\n", 1)[-1]
         m = re.search(r"([A-Z][a-z]+(?: [A-Z][a-z]+)+)", ev)
@@ -72,6 +76,10 @@ class FakeBackend:
         text = self._output(messages, phase)
         prompt_toks = messages_tokens(self, messages)
         out_toks = approx_tokens(text)
+        min_toks = int((extra or {}).get("min_tokens", 0))
+        if out_toks < min_toks:  # vLLM's min_tokens: no EOS before min_tokens outputs
+            text += " report" * (min_toks - out_toks)
+            out_toks = min_toks
         finish = "stop"
         if out_toks > max_tokens:
             text, out_toks, finish = text[: max_tokens * 4], max_tokens, "length"

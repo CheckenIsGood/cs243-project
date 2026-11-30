@@ -19,6 +19,7 @@ The same code runs on SimBackend (virtual clock) and on VLLMBackend (real server
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import random
 from functools import lru_cache
@@ -28,18 +29,34 @@ from typing import Any
 from .clock import now
 from .datasets import Task
 from .model_client import messages_tokens
-from .prompts import FINAL_SCHEMA, evidence_log_messages, parse_final, parse_plan, plan_messages, plan_schema, raw_block
+from .prompts import (FINAL_SCHEMA, evidence_log_messages, parse_final, parse_plan, plan_messages, plan_schema, raw_block,
+                      report_messages)
 from .tools import DelayModel, SearchTool, normalize_query
 
 REACT_STEP_TOKENS = 48
 REACT_SYSTEM = ("You are a research agent. Each turn, write one short line: the next search query to run. "
                 "Tool: search(query) returns passages.")
+# adaptive ReAct (self-terminating, docs/experiment_plan.md Section 8.3 P1): the agent decides when to stop
+# Tuned on Qwen3-8B (docs/experiment_plan.md Section 8.3): the plain "DONE if the passages are enough" prompt stopped
+# after one search 35/41 times; this one gives 1-8 searches (14/18/4/0/2/0/1/2 of 41) and ReAct F1 0.55 vs 0.45.
+REACT_AUTO_SYSTEM = ("You are a research agent answering a multi-hop question: the answer usually depends on an "
+                     "intermediate entity (a person, film, team, place) that must be found first. Each turn, write "
+                     "one short line: either the next search query to run, or DONE. Before writing DONE, check that "
+                     "the passages above contain the final answer itself, not only a related entity; if a passage "
+                     "names an intermediate entity, search for it next. Tool: search(query) returns passages.")
 
 
-def react_messages(question: str, log: str, final: bool = False) -> list[dict[str, str]]:
+def react_done(text: str) -> bool:
+    """The adaptive ReAct step chose to stop: its first line starts with DONE."""
+    line = (text.strip().splitlines() or [""])[0].strip().strip("*`\"'.:").upper()
+    return line.startswith("DONE")
+
+
+def react_messages(question: str, log: str, final: bool = False, adaptive: bool = False) -> list[dict[str, str]]:
     """Append-only: for later turns the user content extends the earlier one, so prefixes are reused."""
-    tail = ("\nNow answer. Return JSON {\"answer\": ...} with a short span." if final else "\nNext query:")
-    return [{"role": "system", "content": REACT_SYSTEM},
+    tail = ("\nNow answer. Return JSON {\"answer\": ...} with a short span." if final
+            else "\nNext query (or DONE):" if adaptive else "\nNext query:")
+    return [{"role": "system", "content": REACT_AUTO_SYSTEM if adaptive else REACT_SYSTEM},
             {"role": "user", "content": f"Question: {question}\n\n{log}" + tail}]
 
 
@@ -65,9 +82,14 @@ class AgentTask:
     task: Task
     arrival: float
     deadline: float  # absolute
-    shape: str  # fanout | orchestrator
-    width: int = 4  # n searches or k workers
+    shape: str  # fanout | react | report | orchestrator. report: a fan-out whose final call writes a long report
+    width: int = 4  # n searches or k workers (the cap when adaptive)
     value: float = 1.0
+    adaptive: bool = False  # the agent decides its own length, up to `width` (ReAct: DONE; fan-out: planner)
+    # length replay (adaptive only): make exactly this many searches, e.g. the N this task chose in a reference run,
+    # so every config does the same work. Same prompts and calls as a natural run of that length; the scheduler is
+    # not told it (only the "oracle" rule reads it).
+    forced_n: int | None = None
 
 
 @dataclass
@@ -87,6 +109,7 @@ class TaskResult:
     final_prompt_tokens: int | None = None
     final_cached_tokens: int | None = None  # prompt tokens served from the prefix cache (vLLM usage details)
     n_preloads: int = 0
+    n_tools: int = 0  # tool calls actually made (searches / workers): the realized task structure
 
 
 @dataclass
@@ -188,7 +211,7 @@ class _Drop(Exception):
 
 async def run_agent_task(at: AgentTask, backend, layer: ServingLayer, delay: DelayModel, seed: int,
                          top_k: int = 4, result_cap: int = 576, preload: bool | str = False, inline_tools: bool = True,
-                         final_max_tokens: int = 64, controller=None) -> TaskResult:
+                         final_max_tokens: int = 64, controller=None, report_out: int = 768) -> TaskResult:
     """preload modes (fan-out tasks): False (off); True (preload each returned result at the task's normal
     priority); "low" (preloads at the lowest engine priority); "jit" (just-in-time: every request's priority is
     the time by which its work is needed -- now for plan/final calls, and for a preload the expected time at which
@@ -202,6 +225,7 @@ async def run_agent_task(at: AgentTask, backend, layer: ServingLayer, delay: Del
     is cancelled (its already-computed KV blocks stay in the prefix cache) and the final call is sent at once."""
     calls = 0
     n_pre = 0
+    n_tools = 0
     t_last = gfin = None
     ctrl = controller if preload == "ctrl" else None
     if preload == "ctrl" and ctrl is None:
@@ -211,7 +235,8 @@ async def run_agent_task(at: AgentTask, backend, layer: ServingLayer, delay: Del
     if ctrl is not None:
         ctrl.task_arrived(key)
 
-    async def llm(stage: str, msgs, max_tokens: int, schema, phase: str | None = None, prio: float | None = None):
+    async def llm(stage: str, msgs, max_tokens: int, schema, phase: str | None = None, prio: float | None = None,
+                  body: dict | None = None):
         nonlocal calls, n_pre
         if not layer.keep(at, stage):
             raise _Drop()
@@ -231,6 +256,8 @@ async def run_agent_task(at: AgentTask, backend, layer: ServingLayer, delay: Del
         extra = {"priority": prio}
         if hasattr(layer, "request_extra"):  # codesign.client.CodesignLayer: priority rule + vllm_xargs
             extra = layer.request_extra(at, stage, phase or stage, msgs, max_tokens, backend)
+        if body:
+            extra = {**extra, **body}
         g = await backend.generate(msgs, max_tokens, phase or stage, schema, extra)
         if hasattr(layer, "on_done"):
             layer.on_done(at, g)
@@ -250,16 +277,29 @@ async def run_agent_task(at: AgentTask, backend, layer: ServingLayer, delay: Del
                 # setting). Turn t: model step (thought / next query) -> search -> result appended.
                 log, last_q = "", at.task.question
                 for t in range(at.width):
-                    g = await llm("step", react_messages(at.task.question, log), REACT_STEP_TOKENS, None, "step")
-                    q = (g.text.strip().splitlines() or [""])[0][:200] or at.task.question
-                    log += f"Thought {t + 1}: {g.text.strip()}\n"
+                    g = await llm("step", react_messages(at.task.question, log, adaptive=at.adaptive),
+                                  REACT_STEP_TOKENS, None, "step")
+                    text = g.text
+                    if at.adaptive and at.forced_n is not None:
+                        if n_tools >= at.forced_n:
+                            break  # replay: this step plays the DONE step, whatever it wrote
+                        if react_done(text):
+                            text = at.task.question  # replay: too early to stop, search the question instead
+                    elif at.adaptive and react_done(text):
+                        if n_tools > 0:
+                            break  # the agent stops; the final call follows
+                        text = at.task.question  # at least one search: a DONE before any search is ignored
+                    n_tools += 1
+                    q = (text.strip().splitlines() or [""])[0][:200] or at.task.question
+                    log += f"Thought {t + 1}: {text.strip()}\n"
                     r = await tool.run(f"c{t + 1}", t, q if q != last_q else f"{q} {t}")
                     if r.error:
                         raise RuntimeError(r.error)
                     last_q = q
                     log += raw_block(r.call_id, q, r.text) + "\n\n"
                 t_last = now()
-                g = gfin = await llm("final", react_messages(at.task.question, log, final=True), final_max_tokens,
+                g = gfin = await llm("final", react_messages(at.task.question, log, final=True, adaptive=at.adaptive),
+                                     final_max_tokens,
                                      FINAL_SCHEMA, "final")
                 try:
                     answer = parse_final(g.text)
@@ -268,8 +308,10 @@ async def run_agent_task(at: AgentTask, backend, layer: ServingLayer, delay: Del
                 end = now()
                 status = "ontime"
                 return TaskResult(at.task_id, at.shape, at.arrival, at.deadline, status, end, answer, calls, t_last,
-                                  gfin.submit_t, gfin.first_token_t, gfin.prompt_tokens, gfin.cached_tokens, n_pre)
-            g = await llm("plan", plan_messages(at.task.question, at.width), 128, plan_schema(at.width), "plan")
+                                  gfin.submit_t, gfin.first_token_t, gfin.prompt_tokens, gfin.cached_tokens, n_pre,
+                                  n_tools)
+            g = await llm("plan", plan_messages(at.task.question, at.width, adaptive=at.adaptive), 128,
+                          plan_schema(at.width), "plan")
             try:
                 qs = parse_plan(g.text)
             except ValueError:
@@ -281,6 +323,11 @@ async def run_agent_task(at: AgentTask, backend, layer: ServingLayer, delay: Del
                     seen.add(k)
                     uniq.append(q)
             uniq = (uniq or [at.task.question])[: at.width]
+            if at.adaptive and at.forced_n is not None:  # replay: exactly forced_n distinct searches
+                uniq = uniq[: at.forced_n]
+                while len(uniq) < at.forced_n:
+                    uniq.append(f"{at.task.question} ({len(uniq) + 1})")
+            n_tools = len(uniq)
             # eager asynchronous tool issue (Lemma 3)
             t_issue = now()
             tools = [asyncio.create_task(tool.run(f"c{i + 1}", i, q)) for i, q in enumerate(uniq)]
@@ -334,7 +381,7 @@ async def run_agent_task(at: AgentTask, backend, layer: ServingLayer, delay: Del
                 await asyncio.gather(*([pending] if pending else []), return_exceptions=True)
                 g = gfin = await llm("final", evidence_log_messages(at.task.question, logged), final_max_tokens,
                                      FINAL_SCHEMA, "final")
-            elif at.shape == "fanout":
+            elif at.shape in ("fanout", "report"):
                 logged: list[str] = []
                 for fut in asyncio.as_completed(tools):
                     r = await fut
@@ -353,8 +400,12 @@ async def run_agent_task(at: AgentTask, backend, layer: ServingLayer, delay: Del
                 if pending is not None and not pending.done():  # final is ready: do not wait for the preload
                     pending.cancel()
                 await asyncio.gather(*([pending] if pending else []), return_exceptions=True)
-                g = gfin = await llm("final", evidence_log_messages(at.task.question, logged), final_max_tokens,
-                                     FINAL_SCHEMA, "final")
+                if at.shape == "report":  # long output of a known length: exactly report_out tokens (min_tokens)
+                    g = gfin = await llm("final", report_messages(at.task.question, logged), report_out, None, "final",
+                                         body={"min_tokens": report_out})
+                else:
+                    g = gfin = await llm("final", evidence_log_messages(at.task.question, logged), final_max_tokens,
+                                         FINAL_SCHEMA, "final")
             else:  # orchestrator with k workers, each: its search -> its own model call
                 async def worker(i: int, q: str):
                     r = await tools[i]
@@ -370,7 +421,7 @@ async def run_agent_task(at: AgentTask, backend, layer: ServingLayer, delay: Del
                 g = gfin = await llm("ofinal", orchestrator_final_messages(at.task.question, list(reports)), final_max_tokens,
                               FINAL_SCHEMA, "final")
             try:
-                answer = parse_final(g.text)
+                answer = g.text[:200] if at.shape == "report" else parse_final(g.text)
             except ValueError:
                 answer = ""
         status, end = "ontime", now()
@@ -389,11 +440,12 @@ async def run_agent_task(at: AgentTask, backend, layer: ServingLayer, delay: Del
                            gfin and gfin.cached_tokens)
     return TaskResult(at.task_id, at.shape, at.arrival, at.deadline, status, end, answer, calls, t_last,
                       gfin and gfin.submit_t, gfin and gfin.first_token_t, gfin and gfin.prompt_tokens,
-                      gfin and gfin.cached_tokens, n_pre)
+                      gfin and gfin.cached_tokens, n_pre, n_tools)
 
 
 def make_workload(tasks: list[Task], rate: float, duration: float, seed: int, shapes=("fanout", "orchestrator"),
-                  width: int = 4, slack=(1.5, 4.0), isolated: dict[str, float] | None = None) -> list[AgentTask]:
+                  width: int = 4, slack=(1.5, 4.0), isolated: dict[str, float] | None = None,
+                  adaptive: bool = False) -> list[AgentTask]:
     """Poisson arrivals at `rate` tasks/s for `duration` s. Deadline = arrival + U(slack) x the task shape's
     isolated (unloaded) completion estimate."""
     rng = random.Random(seed)
@@ -410,7 +462,7 @@ def make_workload(tasks: list[Task], rate: float, duration: float, seed: int, sh
             choices = width[shape]
             w = choices[rng.randrange(len(choices))]
         out.append(AgentTask(f"{base.task_id}#{i}", base, t, t + rng.uniform(*slack) * isolated.get(shape, 15.0),
-                             shape, w))
+                             shape, w, adaptive=adaptive))
         i += 1
     return out
 
@@ -422,7 +474,7 @@ async def serve(workload: list[AgentTask], backend, layer: ServingLayer, delay: 
 
     async def one(at: AgentTask):
         await asyncio.sleep(max(0.0, at.arrival - (now() - t0)))
-        shifted = AgentTask(at.task_id, at.task, t0 + at.arrival, t0 + at.deadline, at.shape, at.width, at.value)
+        shifted = dataclasses.replace(at, arrival=t0 + at.arrival, deadline=t0 + at.deadline)
         r = await run_agent_task(shifted, backend, layer, delay, seed, **kw)
         r.arrival, r.deadline = at.arrival, at.deadline
         for k in ("end", "t_last_tool", "final_submit", "final_first"):

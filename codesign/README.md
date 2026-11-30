@@ -16,7 +16,8 @@ fallback.
   `scripts/analyze_sweep.py`, `scripts/dominance.py`: analysis. Results stay local in `results/` (gitignored).
 - `report/`: the midterm report (ICML template). Build with `latexmk -pdf main.tex`; figures with
   `../project/.venv/bin/python report/make_figs.py` from this folder.
-- **Status and next steps:** `docs/experiment_plan.md` §6–7.
+- **Status and next steps:** `docs/experiment_plan.md` §6–8 (§8: plan changes of 2026-11-24, Sweep A and the
+  predictor).
 - `src/deadline_agent/`, `scripts/`, `data/`: **copies** of the preloading harness, reused for GPU experiments.
 - `docs/{controller_theory,open_problem,general_theory,preload_theory,verification_report,progress_since_pivot}.md`:
   copies of the earlier docs that the theory cites.

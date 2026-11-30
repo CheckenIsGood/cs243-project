@@ -144,5 +144,84 @@
   "preload": "off",
   "ttl_q": 0,
   "kappa": 8
+ },
+ "C2s": {
+  "engine": {},
+  "rule": "plas",
+  "preload": "off",
+  "ttl_q": 0
+ },
+ "C2ps": {
+  "engine": {},
+  "rule": "area",
+  "preload": "off",
+  "ttl_q": 0
+ },
+ "C8": {
+  "engine": {},
+  "rule": "gpu_work",
+  "preload": "off",
+  "ttl_q": 0
+ },
+ "C9": {
+  "engine": {},
+  "rule": "zprime_nokick",
+  "preload": "off",
+  "ttl_q": 0
+ },
+ "Pz": {
+  "engine": {},
+  "rule": "zpred",
+  "preload": "off",
+  "ttl_q": 0
+ },
+ "Pg": {
+  "engine": {},
+  "rule": "gittins",
+  "preload": "off",
+  "ttl_q": 0
+ },
+ "Po": {
+  "engine": {},
+  "rule": "oracle",
+  "preload": "off",
+  "ttl_q": 0
+ },
+ "Pa4": {
+  "engine": {},
+  "rule": "zpred_age",
+  "preload": "off",
+  "ttl_q": 0,
+  "kappa": 4
+ },
+ "Pa8": {
+  "engine": {},
+  "rule": "zpred_age",
+  "preload": "off",
+  "ttl_q": 0,
+  "kappa": 8
+ },
+ "Pa16": {
+  "engine": {},
+  "rule": "zpred_age",
+  "preload": "off",
+  "ttl_q": 0,
+  "kappa": 16
+ },
+ "C3x": {
+  "engine": {
+   "admission": "prefix"
+  },
+  "rule": "zprime",
+  "preload": "off",
+  "ttl_q": 0,
+  "serve_args": "--kv-offloading-backend native --kv-offloading-size 16"
+ },
+ "C0bx": {
+  "engine": {},
+  "rule": "zprime",
+  "preload": "off",
+  "ttl_q": 0,
+  "serve_args": "--kv-offloading-backend native --kv-offloading-size 16"
  }
 }

@@ -9,11 +9,13 @@ export HF_HOME=/workspace/hf HF_HUB_OFFLINE=1
 GPU=$1 PORT=$2 KVB=$3 CFG=$4
 mkdir -p results/logs results/cd_stats
 CONF=$(python -c "import json,sys; c=json.load(open('scripts/cd_configs.json'))['$CFG']['engine']; c['stats_path']='results/cd_stats/gpu$GPU.json'; print(json.dumps(c))")
+# optional per-config vLLM flags (key "serve_args"), e.g. CPU KV offloading for the swap-preemption test (Section 8.6)
+SARGS=$(python -c "import json; print(json.load(open('scripts/cd_configs.json'))['$CFG'].get('serve_args', ''))")
 pkill -f "vllm serv[e].*--port $PORT" || true
 for _ in $(seq 30); do pgrep -f "vllm serv[e].*--port $PORT" > /dev/null || break; sleep 2; done
 log=results/logs/serve_gpu${GPU}.log
 CUDA_VISIBLE_DEVICES=$GPU CODESIGN="$CONF" KV_BLOCKS="$KVB" PORT=$PORT PREFIX_CACHE=1 MAXLEN=${MAXLEN:-16384} MAXSEQS=256 SCHED=priority \
-  EXTRA_ARGS="--scheduler-cls codesign.vllm_sched.CodesignScheduler" nohup scripts/serve_model.sh > "$log" 2>&1 &
+  EXTRA_ARGS="--scheduler-cls codesign.vllm_sched.CodesignScheduler $SARGS" nohup scripts/serve_model.sh > "$log" 2>&1 &
 spid=$!
 for _ in $(seq 120); do
   curl -sf http://127.0.0.1:$PORT/health > /dev/null && break

@@ -187,6 +187,52 @@ applies.
 What is new is that it carries over unchanged to chains with **random time lags**: lags enter only the CP term.
 This settles R2/R4 against OPT_na for the agent workload with constant 2 and no Δ dependence.
 
+### 2.1 Random number of nodes (self-terminating agents), added 2026-11-25
+
+Self-terminating agents decide their own length: a ReAct agent writes DONE, or a planner picks how many searches
+to make. Model this as a stop decision revealed when a node ends: after node i, the task ends with probability
+stop_i, else node i+1 follows after its lag.
+- The decision must be independent across tasks and of the lags.
+- It may depend on the task's own work-process state, e.g. on node i's realized length.
+
+With this added, the task is still a finite-state Markov work process with at most one available node. That is
+all Lemmas G1–G3 use:
+- G1: the fast single machine observes the stop decision as a state transition and draws lags itself.
+- G2: Gittins optimality holds for any finite-state Markov work process.
+- G3: the classification of instants does not depend on the node count, and CP_J counts only the executed
+  nodes and the lags between them.
+
+**So Theorem G holds unchanged for a random number of nodes.**
+
+Code: `PTask.stop`. It defaults to `()`, so every earlier result and check is unchanged.
+
+**Checks** (`tests/test_random_node_count.py`):
+- the realization law (executed nodes form a prefix; probabilities and E[W] consistent);
+- the exact Gittins index against brute force, and quanta strictly decreasing on every realization;
+- Gittins equal to the exact single-machine optimum;
+- G3 on more than 1500 (task, realization) pairs with m ∈ {1, 2, 3};
+- **E[ALG] ≤ LB_cp + Gitt₁ − Σ w E[W] ≤ 2·OPT_na against an exact preemptive DP**. The DP is new
+  (`opt_na_m1`), handles releases, lags and stops, and is checked against `opt_pmtn_dp` on fixed chains. Worst
+  ratio 1.060 over 40 instances.
+
+**Mutations:**
+- A fixed priority (WSEPT, index at release) violates the bound when most tasks stop early.
+- **Ranking by expected remaining work (the P3 rule zpred, SERPT-like) is not optimal.**
+  - The instance: three tasks that stop after a unit node with probability 1/2, otherwise 6 more units, plus a
+    3-unit job.
+  - Gittins = OPT = 63/2, expected remaining = 33, fixed priority = 36.
+  - Over 59 random small instances, expected-remaining work was never worse than Gittins. The gap needs specific
+    laws, which matches the GPU and simulator ties (`docs/experiment_plan.md` §8.3).
+
+**Scope and limits:**
+1. The policy must know the true law. Our client learns it online from finished tasks (per agent type), so the
+   guarantee is for the limit of the learned law.
+2. The client's index stops only at model-call boundaries ("the next j calls"). The Gittins index here allows any
+   stopping time, including inside a node.
+3. This is the machine model with a preemptive benchmark, like Theorem G itself. The engine versions (Thm H, DR)
+   with a random node count are **not** checked. DR's index is w/E[Z′] with Δ_s = CV²(s_K), so it is the
+   natural candidate for zpred, but its proof was done for a fixed chain.
+
 ## 3. Theorem P: the index policy against the clairvoyant optimum, general DAGs (R2/R4)
 
 **Lemma P1.** Let X, Y ≥ 0 be independent with E X = E Y = 1 and CV² ≤ Δ. Then

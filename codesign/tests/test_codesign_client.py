@@ -43,7 +43,7 @@ def test_rules_and_index_ordering():
     small, big = task_nodes("fanout", 2, e), task_nodes("react", 6, e)
     assert zprime(small, cal, 50_000, 8000) < zprime(big, cal, 50_000, 8000)
     assert zprime(small, cal, None, 0) < zprime(small, cal, 50_000, 8000)  # memory terms only add
-    for rule in ("fcfs", "zprime", "task_fcfs", "plas", "area"):
+    for rule in ("fcfs", "zprime", "task_fcfs", "plas", "area", "zprime_age", "zprime_nokick", "gpu_work"):
         be = Recording(prefix_cache=True)
         wl = make_workload([fixture_task()[0]], 0.5, 10.0, seed=3, shapes=("fanout", "react"),
                            width={"fanout": [2, 4], "react": [2, 3]}, slack=(1000, 1000))
@@ -86,3 +86,23 @@ def test_aging_priority_bounds_overtaking():
     small.arrival = big.arrival + 100.0
     assert lay.request_extra(small, "s", "plan", [], 128, None)["priority"] < \
         lay.request_extra(big, "s", "step", [], 48, None)["priority"]
+
+
+def test_ablation_indices_drop_exactly_their_terms():
+    """zprime_nokick drops only the kick charge alpha(l+ + L_max) per node; gpu_work keeps only prefill + decode."""
+    from deadline_agent.multiagent import AgentTask as AT
+    e, cal, M, L = ShapeEst(), Calib(), 16_000, 8184
+    t = fixture_task()[0]
+    for shape, width in (("fanout", 2), ("fanout", 8), ("react", 2), ("react", 6)):
+        nodes = task_nodes(shape, width, e)
+        full = zprime(nodes, cal, M, L)
+        work = sum(cal.alpha * (q + rho) + cal.c * X for rho, q, X in nodes)
+        kick = sum(cal.alpha * (rho + q + X + L) for rho, q, X in nodes)
+        at = AT(f"{shape}{width}#0", t, 0.0, 1e3, shape, width)
+        idx = {r: CodesignLayer(r, M_tokens=M, L_max=L).task_index(at) for r in ("zprime", "zprime_nokick", "gpu_work")}
+        assert abs(idx["zprime"] - full) < 1e-12
+        assert abs(idx["zprime_nokick"] - (full - kick)) < 1e-12
+        assert abs(idx["gpu_work"] - work) < 1e-12
+        assert idx["gpu_work"] < idx["zprime_nokick"] < idx["zprime"]
+        x = CodesignLayer("zprime_nokick", M_tokens=M, L_max=L).request_extra(at, "s", "plan", [], 128, None)
+        assert x["priority"] == idx["zprime_nokick"]
