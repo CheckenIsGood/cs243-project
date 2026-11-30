@@ -1,18 +1,23 @@
-\begin{thebibliography}{4}
+\begin{thebibliography}{11}
 \providecommand{\natexlab}[1]{#1}
 \providecommand{\url}[1]{\texttt{#1}}
 \expandafter\ifx\csname urlstyle\endcsname\relax
   \providecommand{\doi}[1]{doi: #1}\else
   \providecommand{\doi}{doi: \begingroup \urlstyle{rm}\Url}\fi
 
-\bibitem[Kwon et~al.(2023)Kwon, Li, Zhuang, Sheng, Zheng, Yu, Gonzalez, Zhang,
-  and Stoica]{kwon2023vllm}
-Kwon, W., Li, Z., Zhuang, S., Sheng, Y., Zheng, L., Yu, C.~H., Gonzalez, J.~E.,
-  Zhang, H., and Stoica, I.
-\newblock Efficient memory management for large language model serving with
-  {PagedAttention}.
-\newblock In \emph{Proceedings of the 29th Symposium on Operating Systems
-  Principles (SOSP)}, 2023.
+\bibitem[Abhyankar et~al.(2024)Abhyankar, He, Srivatsa, Zhang, and
+  Zhang]{abhyankar2024infercept}
+Abhyankar, R., He, Z., Srivatsa, V., Zhang, H., and Zhang, Y.
+\newblock {INFERCEPT}: Efficient intercept support for augmented large language
+  model inference.
+\newblock In \emph{Proceedings of the 41st International Conference on Machine
+  Learning (ICML)}, 2024.
+
+\bibitem[Gittins(1979)]{gittins1979bandit}
+Gittins, J.~C.
+\newblock Bandit processes and dynamic allocation indices.
+\newblock \emph{Journal of the Royal Statistical Society: Series B},
+  41\penalty0 (2):\penalty0 148--177, 1979.
 
 \bibitem[Li et~al.(2025)Li, Mang, He, Zhang, Mao, Chen, Cheung, Gonzalez, and
   Stoica]{li2025continuum}
@@ -30,10 +35,49 @@ Luo, M., Shi, X., Cai, C., Zhang, T., Wong, J., Wang, Y., Wang, C., Huang, Y.,
   programs.
 \newblock \emph{arXiv preprint arXiv:2502.13965}, 2025.
 
+\bibitem[Megow \& Schulz(2004)Megow and Schulz]{megow2004online}
+Megow, N. and Schulz, A.~S.
+\newblock On-line scheduling to minimize average completion time revisited.
+\newblock \emph{Operations Research Letters}, 32\penalty0 (5):\penalty0
+  485--490, 2004.
+
+\bibitem[Megow \& Vredeveld(2014)Megow and Vredeveld]{megow2014tight}
+Megow, N. and Vredeveld, T.
+\newblock A tight 2-approximation for preemptive stochastic scheduling.
+\newblock \emph{Mathematics of Operations Research}, 39\penalty0 (4):\penalty0
+  1297--1310, 2014.
+
+\bibitem[{Qwen Team}(2025)]{qwen3}
+{Qwen Team}.
+\newblock {Qwen3} technical report.
+\newblock \emph{arXiv preprint arXiv:2505.09388}, 2025.
+
 \bibitem[Shahout et~al.(2024)Shahout, Liang, Xin, Lao, Cui, Yu, and
   Mitzenmacher]{shahout2024lamps}
 Shahout, R., Liang, C., Xin, S., Lao, Q., Cui, Y., Yu, M., and Mitzenmacher, M.
 \newblock Fast inference for augmented large language models.
 \newblock \emph{arXiv preprint arXiv:2410.18248}, 2024.
+
+\bibitem[Smith(1956)]{smith1956various}
+Smith, W.~E.
+\newblock Various optimizers for single-stage production.
+\newblock \emph{Naval Research Logistics Quarterly}, 3\penalty0
+  (1--2):\penalty0 59--66, 1956.
+
+\bibitem[Yang et~al.(2018)Yang, Qi, Zhang, Bengio, Cohen, Salakhutdinov, and
+  Manning]{yang2018hotpotqa}
+Yang, Z., Qi, P., Zhang, S., Bengio, Y., Cohen, W.~W., Salakhutdinov, R., and
+  Manning, C.~D.
+\newblock {HotpotQA}: A dataset for diverse, explainable multi-hop question
+  answering.
+\newblock In \emph{Proceedings of the 2018 Conference on Empirical Methods in
+  Natural Language Processing (EMNLP)}, 2018.
+
+\bibitem[Yao et~al.(2023)Yao, Zhao, Yu, Du, Shafran, Narasimhan, and
+  Cao]{yao2023react}
+Yao, S., Zhao, J., Yu, D., Du, N., Shafran, I., Narasimhan, K., and Cao, Y.
+\newblock {ReAct}: Synergizing reasoning and acting in language models.
+\newblock In \emph{International Conference on Learning Representations
+  (ICLR)}, 2023.
 
 \end{thebibliography}

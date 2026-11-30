@@ -2,7 +2,8 @@
 
   ../project/.venv/bin/python report/make_progress_figs.py
 
-Needs the git-ignored run logs under results/ (sweep_a, p3r, p3a, p3r_rate1.0, p3r_rate1.5, longout). Every
+Needs the git-ignored run logs under results/ (sweep, sweep_a, sweep_m, p3r, p3a, p3r_rate1.0, p3r_rate1.5,
+longout). Every
 number drawn is also written to report/figs/progress_fig_data.json, so the figures can be checked without the logs.
 
 Rules followed, so that the figures hide nothing:
@@ -308,9 +309,49 @@ def fig_rates():
     plt.close(fig)
 
 
+def fig_memory():
+    """Z' vs FCFS as KV memory grows. 12.8k: Sweep M (5 seeds); 16k: Sweep A (7 seeds); 24k, 30k, full: the
+    midterm sweep (3 seeds, an earlier host). Paired seconds saved with 95% CIs, and both rules' p90."""
+    cells = [("12.8k", RES / "sweep_m", "kv800", "5 seeds"), ("16k", RES / "sweep_a", "kv1000", "7 seeds"),
+             ("24k", RES / "sweep", "kv1500", "3 seeds*"), ("30k", RES / "sweep", "kv1875", "3 seeds*"),
+             ("full\n(167k)", RES / "sweep", "kvfull", "3 seeds*")]
+    rows = []
+    for lab, root, kv, note in cells:
+        lat, _ = load(root, kv)
+        rows.append((lab, note, paired(lat["C0a"], lat["C0b"]), level(lat["C0a"]), level(lat["C0b"])))
+    DATA["memory"] = {r[0].replace("\n", " "): {"saved": r[2], "fcfs": r[3], "zprime": r[4], "note": r[1]}
+                      for r in rows}
+    fig, (a, b) = plt.subplots(1, 2, figsize=(6.9, 2.3))
+    x = np.arange(len(rows))
+    for i, r in enumerate(rows):
+        s_ = r[2]
+        a.plot([i, i], [s_["lo"], s_["hi"]], color=BLUE, lw=1.6)
+        a.plot(i, s_["mean"], "o", color=BLUE, ms=6, mec="white", mew=0.8, zorder=3)
+        a.annotate(f"{s_['mean'] + 0.0:+.1f}".replace("-0.0", "0.0"), (i, s_["hi"]), xytext=(0, 3), textcoords="offset points", ha="center",
+                   fontsize=6.5, color="#374151")
+    a.axhline(0, color="#111827", lw=0.7)
+    a.set_ylim(top=max(r[2]["hi"] for r in rows) + 2.5)
+    b.plot(x, [r[3]["p90"] for r in rows], color=GRAY, marker="o", ms=5, lw=1.4, label="vLLM FCFS (C0a)")
+    b.plot(x, [r[4]["p90"] for r in rows], color=BLUE, marker="D", ms=5, lw=1.4, label="Z' (C0b)")
+    ticks = [f"{r[0]}\n{r[1]}" for r in rows]
+    for ax, t, yl in ((a, "(a) mean seconds saved per task by Z', 95% CI", "seconds saved vs vLLM FCFS"),
+                      (b, "(b) 90th percentile", "p90 completion time (s)")):
+        ax.set_xticks(x, ticks)
+        ax.set_xlabel("KV cache size (tokens)")
+        ax.set_ylabel(yl)
+        ax.set_title(t, loc="left")
+        ax.grid(axis="y", lw=0.4, color="#e5e7eb")
+        ax.set_axisbelow(True)
+    b.set_ylim(0, None)
+    b.legend(fontsize=6.5, loc="lower left")
+    fig.tight_layout()
+    fig.savefig(OUT / "memory_sizes.pdf")
+    plt.close(fig)
+
+
 if __name__ == "__main__":
     OUT.mkdir(exist_ok=True)
-    for f in (fig_sweep_a, fig_pred, fig_longout, fig_aging_pred, fig_rates):
+    for f in (fig_sweep_a, fig_memory, fig_pred, fig_longout, fig_aging_pred, fig_rates):
         f()
         print("done", f.__name__)
     (OUT / "progress_fig_data.json").write_text(json.dumps(DATA, indent=1, sort_keys=True))
