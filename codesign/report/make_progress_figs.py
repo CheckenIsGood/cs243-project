@@ -33,7 +33,10 @@ RES = ROOT / "results"
 OUT = ROOT / "report" / "figs"
 DATA: dict = {}
 
+# The midterm report's colours (report/make_figs.py): vLLM gray, Continuum-like orange, Autellix-like green, ours
+# blue. Ablations of ours are light blue, extensions of ours dark blue, the oracle purple, LAMPS-like brown.
 GRAY, ORANGE, GREEN, BLUE, PURPLE, LIGHTBLUE = "#6b7280", "#eb6834", "#1baf7a", "#2a78d6", "#8b5cf6", "#8fb8e8"
+DARKBLUE, BROWN, TAN, TEAL = "#1e4f91", "#9a6b3f", "#f0a27a", "#0e9aa7"
 plt.rcParams.update({"font.size": 7.5, "axes.spines.top": False, "axes.spines.right": False, "axes.linewidth": 0.6,
                      "xtick.major.width": 0.6, "ytick.major.width": 0.6, "legend.frameon": False,
                      "pdf.fonttype": 42, "font.family": "DejaVu Sans", "axes.titlesize": 8})
@@ -102,14 +105,13 @@ def level(d: dict, keys=None) -> dict:
 
 
 # ---------------------------------------------------------------- drawing helpers
-def ci_rows(ax, rows, title, xlabel="seconds saved per task vs vLLM FCFS"):
+def ci_rows(ax, rows, title, xlabel="seconds saved per task vs vLLM"):
     """Horizontal dot-and-whisker plot (95% CI). rows: (label, stats, colour), drawn top to bottom."""
     for i, (lab, s, c) in enumerate(rows):
         y = len(rows) - 1 - i
         ax.plot([s["lo"], s["hi"]], [y, y], color=c, lw=1.6, solid_capstyle="round")
         ax.plot(s["mean"], y, "o", color=c, ms=6, mec="white", mew=0.8, zorder=3)
-        sig = "*" if s["lo"] > 0 or s["hi"] < 0 else ""
-        ax.annotate(f"{s['mean']:+.1f}{sig}", (s["hi"], y), xytext=(3, 0), textcoords="offset points",
+        ax.annotate(f"{s['mean']:+.1f}", (s["hi"], y), xytext=(3, 0), textcoords="offset points",
                     va="center", fontsize=6.5, color="#374151")
     ax.axvline(0, color="#111827", lw=0.7)
     ax.set_yticks(range(len(rows)), [r[0] for r in reversed(rows)])
@@ -136,7 +138,7 @@ def cdf(ax, series, title):
     ax.legend(loc="lower right", fontsize=6.5, handlelength=2.2)
 
 
-def grouped_ci(ax, groups, series, title, ylabel="seconds saved per task vs vLLM FCFS"):
+def grouped_ci(ax, groups, series, title, ylabel="seconds saved per task vs vLLM"):
     """Vertical grouped dot-and-whisker (95% CI): groups on x, one offset series per rule.
     series: (label, colour, marker, [stats per group])."""
     n = len(series)
@@ -165,18 +167,18 @@ def fig_sweep_a():
     lat, info = load(RES / "sweep_a")
     base = lat["C0a"]
     r6 = {k for k, (sh, mc, _) in info.items() if sh != "fanout" and mc - 1 == 6}
-    cfgs = [("Z' (C0b, ours)", "C0b", BLUE), ("Z' w/o kick term (C9)", "C9", LIGHTBLUE),
-            ("GPU work only (C8)", "C8", LIGHTBLUE), ("aging γ=8 (A8)", "A8", BLUE), ("aging γ=4 (A4)", "A4", BLUE),
-            ("aging γ=2 (A2)", "A2", BLUE), ("aging γ=1 (A1)", "A1", BLUE), ("task FCFS (C1s)", "C1s", GRAY),
-            ("Continuum-like (C1)", "C1", GRAY), ("Autellix-like (C2s)", "C2s", GRAY),
-            ("LAMPS-like (C2ps)", "C2ps", GRAY)]
+    cfgs = [("Ours ($Z'$)", "C0b", BLUE), ("Ours + aging, γ=8", "A8", DARKBLUE), ("Ours + aging, γ=4", "A4", DARKBLUE),
+            ("Ours + aging, γ=2", "A2", DARKBLUE), ("Ours + aging, γ=1", "A1", DARKBLUE),
+            ("Ours without kick term", "C9", LIGHTBLUE), ("GPU work only", "C8", LIGHTBLUE),
+            ("Task FCFS", "C1s", TAN), ("Continuum-like", "C1", ORANGE), ("Autellix-like", "C2s", GREEN),
+            ("LAMPS-like", "C2ps", BROWN)]
     all_ = [(lab, paired(base, lat[c]), col) for lab, c, col in cfgs]
     six = [(lab, paired(base, lat[c], r6), col) for lab, c, col in cfgs]
     DATA["sweep_a"] = {"all_tasks": stats_of(cfgs, all_), "react6_tasks": stats_of(cfgs, six),
                        "n_react6_tasks": len(r6)}
     fig, (a, b) = plt.subplots(1, 2, figsize=(6.9, 2.7), sharey=True)
-    ci_rows(a, all_, f"(a) all {all_[0][1]['n']} tasks, {all_[0][1]['seeds']} seeds")
-    ci_rows(b, six, f"(b) six-turn ReAct tasks only ({len(r6)} tasks)")
+    ci_rows(a, all_, f"(a) All {all_[0][1]['n']} tasks")
+    ci_rows(b, six, f"(b) Six-turn ReAct tasks only ({len(r6)} tasks)")
     fig.tight_layout()
     fig.savefig(OUT / "sweep_a.pdf")
     plt.close(fig)
@@ -193,24 +195,23 @@ def fig_pred():
         return "ReAct\n1" if n <= 1 else "ReAct\n2" if n == 2 else "ReAct\n3–8"
     groups = ["fan-out\n1–3", "fan-out\n4–8", "ReAct\n1", "ReAct\n2", "ReAct\n3–8"]
     keys = {g: {k for k in info if cls(k) == g} for g in groups}
-    cfgs = [("oracle length (Po)", "Po", PURPLE), ("predictor (Pz, ours)", "Pz", BLUE),
-            ("Gittins (Pg, ours)", "Pg", BLUE), ("Autellix-like (C2s)", "C2s", GRAY),
-            ("cap Z' + aging (A8)", "A8", LIGHTBLUE), ("cap Z' (C0b)", "C0b", LIGHTBLUE),
-            ("Continuum-like (C1)", "C1", GRAY)]
+    cfgs = [("Oracle (told the length)", "Po", PURPLE), ("Ours: predictor", "Pz", BLUE),
+            ("Ours: Gittins index", "Pg", DARKBLUE), ("Autellix-like", "C2s", GREEN),
+            ("Ours, no predictor + aging", "A8", LIGHTBLUE), ("Ours, no predictor", "C0b", LIGHTBLUE),
+            ("Continuum-like", "C1", ORANGE)]
     all_ = [(lab, paired(base, lat[c]), col) for lab, c, col in cfgs]
-    sel = [("Autellix-like (C2s)", GREEN, "s", "C2s"), ("predictor (Pz)", BLUE, "D", "Pz"),
-           ("oracle (Po)", PURPLE, "^", "Po")]
+    sel = [("Autellix-like", GREEN, "s", "C2s"), ("Ours: predictor", BLUE, "D", "Pz"),
+           ("Oracle", PURPLE, "^", "Po")]
     per = [(lab, c, m, [paired(base, lat[cfg], keys[g]) for g in groups]) for lab, c, m, cfg in sel]
     DATA["pred_replay"] = {"all_tasks": stats_of(cfgs, all_),
                            "by_class": {s[3]: dict(zip([g.replace("\n", " ") for g in groups], p[3]))
                                         for s, p in zip(sel, per)},
                            "class_sizes": {g.replace("\n", " "): len(keys[g]) for g in groups}}
     fig, (a, b) = plt.subplots(1, 2, figsize=(6.9, 2.6), gridspec_kw=dict(width_ratios=[1, 1.15]))
-    ci_rows(a, all_, f"(a) all {all_[0][1]['n']} tasks, {all_[0][1]['seeds']} seeds")
-    grouped_ci(b, [f"{g}\n(n={len(keys[g])})" for g in groups], per, "(b) by realized length", ylabel="seconds saved vs vLLM FCFS")
+    ci_rows(a, all_, f"(a) All {all_[0][1]['n']} tasks")
+    grouped_ci(b, [f"{g}\n(n={len(keys[g])})" for g in groups], per, "(b) By number of searches made")
     b.set_ylim(top=b.get_ylim()[1] + 14)  # headroom for the legend, so it covers no data
     b.legend(fontsize=6.5, loc="upper center", ncol=3, handlelength=1)
-    b.set_title("(b) by realized length (searches)", loc="left")
     fig.tight_layout()
     fig.savefig(OUT / "pred.pdf")
     plt.close(fig)
@@ -221,14 +222,14 @@ def fig_longout():
     base = lat["C0a"]
     rep = {k for k, (sh, _, _) in info.items() if sh == "report"}
     oth = set(info) - rep
-    cfgs = [("Thm D adm. + CPU offload (C3x)", "C3x", BLUE), ("Thm D admission (C3)", "C3", BLUE),
-            ("Z' + CPU offload (C0bx)", "C0bx", BLUE), ("Z', stock admission (C0b)", "C0b", BLUE),
-            ("Z' w/o kick term (C9)", "C9", LIGHTBLUE), ("Z' + aging γ=8 (A8)", "A8", LIGHTBLUE),
-            ("GPU work only (C8)", "C8", LIGHTBLUE), ("Autellix-like (C2s)", "C2s", GRAY)]
+    cfgs = [("Ours + full admission + offload", "C3x", DARKBLUE), ("Ours + full admission", "C3", TEAL),
+            ("Ours + CPU offload", "C0bx", BLUE), ("Ours ($Z'$)", "C0b", BLUE),
+            ("Ours without kick term", "C9", LIGHTBLUE), ("Ours + aging, γ=8", "A8", LIGHTBLUE),
+            ("GPU work only", "C8", LIGHTBLUE), ("Autellix-like", "C2s", GREEN)]
     all_ = [(lab, paired(base, lat[c]), col) for lab, c, col in cfgs]
     groups = [f"report tasks\n(n={len(rep)})", f"all other tasks\n(n={len(oth)})"]
-    sel = [("GPU work only (C8)", ORANGE, "s", "C8"), ("Z' (C0b)", LIGHTBLUE, "o", "C0b"),
-           ("Thm D adm. (C3)", GREEN, "v", "C3"), ("C3 + offload (C3x)", BLUE, "D", "C3x")]
+    sel = [("GPU work only", LIGHTBLUE, "s", "C8"), ("Ours", BLUE, "o", "C0b"),
+           ("Ours + full adm.", TEAL, "v", "C3"), ("Ours + full adm. + offload", DARKBLUE, "D", "C3x")]
     per = [(lab, c, m, [paired(base, lat[cfg], rep), paired(base, lat[cfg], oth)]) for lab, c, m, cfg in sel]
     DATA["longout"] = {"all_tasks": stats_of(cfgs, all_),
                        "levels": {c: level(lat[c]) for c in ["C0a"] + [x[1] for x in cfgs]},
@@ -239,24 +240,23 @@ def fig_longout():
     a = fig.add_subplot(gs[0, 0])
     b = fig.add_subplot(gs[0, 1])
     c = fig.add_subplot(gs[1, :])
-    ci_rows(a, all_, f"(a) all {all_[0][1]['n']} tasks, {all_[0][1]['seeds']} seeds")
-    grouped_ci(b, groups, per, "(b) who pays: report tasks vs the rest")
-    cdf(c, [("vLLM FCFS (C0a)", lat["C0a"], GRAY, "-"), ("GPU work only (C8)", lat["C8"], ORANGE, "--"),
-            ("Z', stock admission (C0b)", lat["C0b"], LIGHTBLUE, "-"),
-            ("Thm D admission (C3)", lat["C3"], GREEN, "-."),
-            ("Thm D adm. + CPU offload (C3x)", lat["C3x"], BLUE, "-")],
-        "(c) full distribution of completion times (all tasks)")
+    ci_rows(a, all_, f"(a) All {all_[0][1]['n']} tasks")
+    grouped_ci(b, groups, per, "(b) Report tasks vs the rest")
+    cdf(c, [("vLLM", lat["C0a"], GRAY, "-"), ("GPU work only", lat["C8"], LIGHTBLUE, "--"),
+            ("Ours", lat["C0b"], BLUE, "-"), ("Ours + full admission", lat["C3"], TEAL, "-."),
+            ("Ours + full admission + CPU offload", lat["C3x"], DARKBLUE, "-")],
+        "(c) Distribution of completion times, all tasks")
     fig.tight_layout()
     fig.savefig(OUT / "longout.pdf")
     plt.close(fig)
 
 
 def fig_aging_pred():
-    lat, _ = load(RES / "p3a")  # this run has no FCFS arm: compare with Pz rerun on the same host
-    _, info = load(RES / "p3r")  # length classes from the reference FCFS run (the same replayed tasks)
+    lat, _ = load(RES / "p3a")  # this run has no vLLM arm: compare with the predictor rerun on the same host
+    _, info = load(RES / "p3r")  # length classes from the reference run (the same replayed tasks)
     base = lat["Pz"]
     long_ = {k for k, (sh, _, n) in info.items() if sh != "fanout" and n >= 3}
-    cfgs = [("κ=16 (Pa16)", "Pa16"), ("κ=8 (Pa8)", "Pa8"), ("κ=4 (Pa4)", "Pa4")]
+    cfgs = [("κ = 16", "Pa16"), ("κ = 8", "Pa8"), ("κ = 4", "Pa4")]
     series = []
     for lab, c in cfgs:
         p_pz, p_c = np.percentile(list(base.values()), 90), np.percentile(list(lat[c].values()), 90)
@@ -264,11 +264,11 @@ def fig_aging_pred():
         series.append((lab, c, paired(base, lat[c]), paired(base, lat[c], long_), p90))
     DATA["aging_pred"] = {c: {"all": a, "react3plus": l, "p90_saved": p["mean"]} for _, c, a, l, p in series}
     DATA["aging_pred"]["n_react3plus"] = len(long_)
-    fig, ax = plt.subplots(figsize=(3.3, 2.4))
-    cols, marks = [BLUE, LIGHTBLUE, PURPLE], ["D", "o", "^"]
-    grouped_ci(ax, ["mean\nall tasks", f"mean, ReAct 3–8\n(n={len(long_)})", "p90\n(point value)"],
+    fig, ax = plt.subplots(figsize=(3.3, 2.3))
+    cols, marks = [LIGHTBLUE, BLUE, DARKBLUE], ["o", "D", "s"]
+    grouped_ci(ax, ["mean,\nall tasks", f"mean, ReAct with\n3–8 searches (n={len(long_)})", "90th\npercentile"],
                [(lab, cols[i], marks[i], [a, l, p]) for i, (lab, c, a, l, p) in enumerate(series)],
-               "", ylabel="seconds saved vs predictor (Pz)")
+               "", ylabel="seconds saved vs predictor")
     ax.legend(fontsize=6.5, loc="upper left", handlelength=1)
     fig.tight_layout()
     fig.savefig(OUT / "aging_pred.pdf")
@@ -279,13 +279,13 @@ def fig_rates():
     rates = ["1.0", "1.5", "2.0"]
     dirs = {"1.0": RES / "p3r_rate1.0", "1.5": RES / "p3r_rate1.5", "2.0": RES / "p3r"}
     lats = {r: load(d)[0] for r, d in dirs.items()}
-    rules = [("vLLM FCFS (C0a)", "C0a", GRAY, "o", "-"), ("Autellix-like (C2s)", "C2s", GREEN, "s", "--"),
-             ("predictor (Pz, ours)", "Pz", BLUE, "D", "-"), ("oracle length (Po)", "Po", PURPLE, "^", ":")]
+    rules = [("vLLM", "C0a", GRAY, "o", "-"), ("Autellix-like", "C2s", GREEN, "s", "--"),
+             ("Ours: predictor", "Pz", BLUE, "D", "-"), ("Oracle", "Po", PURPLE, "^", ":")]
     lev = {c: [level(lats[r][c]) for r in rates] for _, c, _, _, _ in rules}
     DATA["rates"] = {c: dict(zip(rates, v)) for c, v in lev.items()}
     DATA["rates"]["pz_saved_vs_c2s"] = {r: paired(lats[r]["C2s"], lats[r]["Pz"]) for r in rates}
-    xt = [f"{r}\n({lev['C0a'][i]['seeds']} seeds, host {'A' if r == '2.0' else 'B'})" for i, r in enumerate(rates)]
-    fig, (a, b) = plt.subplots(1, 2, figsize=(6.9, 2.4))
+    xt = [f"{r}\n({lev['C0a'][i]['seeds']} workloads)" for i, r in enumerate(rates)]
+    fig, (a, b) = plt.subplots(1, 2, figsize=(6.9, 2.3))
     x = np.arange(3)
     for j, (lab, c, col, m, ls) in enumerate(rules):
         off = (j - 1.5) * 0.06
@@ -294,10 +294,10 @@ def fig_rates():
                                                           [s["hi"] - s["mean"] for s in v]],
                    color=col, marker=m, ms=4.5, lw=1.4, ls=ls, capsize=0, label=lab)
         b.plot(x + off, [s["p90"] for s in v], color=col, marker=m, ms=4.5, lw=1.4, ls=ls, label=lab)
-    for ax, t, yl in ((a, "(a) mean with 95% CI", "mean completion time (s)"),
-                      (b, "(b) 90th percentile", "p90 completion time (s)")):
+    for ax, t, yl in ((a, "(a) Mean (95% CI)", "mean completion time (s)"),
+                      (b, "(b) 90th percentile", "completion time (s)")):
         ax.set_xticks(x, xt)
-        ax.set_xlabel("arrival rate (tasks/s)")
+        ax.set_xlabel("arrival rate (tasks per second)")
         ax.set_ylabel(yl)
         ax.set_title(t, loc="left")
         ax.set_ylim(0, None)
@@ -310,34 +310,32 @@ def fig_rates():
 
 
 def fig_memory():
-    """Z' vs FCFS as KV memory grows. 12.8k: Sweep M (5 seeds); 16k: Sweep A (7 seeds); 24k, 30k, full: the
-    midterm sweep (3 seeds, an earlier host). Paired seconds saved with 95% CIs, and both rules' p90."""
-    cells = [("12.8k", RES / "sweep_m", "kv800", "5 seeds"), ("16k", RES / "sweep_a", "kv1000", "7 seeds"),
-             ("24k", RES / "sweep", "kv1500", "3 seeds*"), ("30k", RES / "sweep", "kv1875", "3 seeds*"),
-             ("full\n(167k)", RES / "sweep", "kvfull", "3 seeds*")]
+    """Ours vs vLLM as KV memory grows. 12.8k: 5 workloads; 16k: 7; 24k, 30k, full: the midterm sweep (3 each)."""
+    cells = [("12.8k", RES / "sweep_m", "kv800"), ("16k", RES / "sweep_a", "kv1000"),
+             ("24k", RES / "sweep", "kv1500"), ("30k", RES / "sweep", "kv1875"),
+             ("Full\n(167k)", RES / "sweep", "kvfull")]
     rows = []
-    for lab, root, kv, note in cells:
+    for lab, root, kv in cells:
         lat, _ = load(root, kv)
-        rows.append((lab, note, paired(lat["C0a"], lat["C0b"]), level(lat["C0a"]), level(lat["C0b"])))
-    DATA["memory"] = {r[0].replace("\n", " "): {"saved": r[2], "fcfs": r[3], "zprime": r[4], "note": r[1]}
-                      for r in rows}
-    fig, (a, b) = plt.subplots(1, 2, figsize=(6.9, 2.3))
+        rows.append((lab, paired(lat["C0a"], lat["C0b"]), level(lat["C0a"]), level(lat["C0b"])))
+    DATA["memory"] = {r[0].replace("\n", " "): {"saved": r[1], "fcfs": r[2], "zprime": r[3]} for r in rows}
+    fig, (a, b) = plt.subplots(1, 2, figsize=(6.9, 2.2))
     x = np.arange(len(rows))
     for i, r in enumerate(rows):
-        s_ = r[2]
+        s_ = r[1]
         a.plot([i, i], [s_["lo"], s_["hi"]], color=BLUE, lw=1.6)
         a.plot(i, s_["mean"], "o", color=BLUE, ms=6, mec="white", mew=0.8, zorder=3)
-        a.annotate(f"{s_['mean'] + 0.0:+.1f}".replace("-0.0", "0.0"), (i, s_["hi"]), xytext=(0, 3), textcoords="offset points", ha="center",
-                   fontsize=6.5, color="#374151")
+        a.annotate(f"{s_['mean'] + 0.0:+.1f}".replace("-0.0", "0.0"), (i, s_["hi"]), xytext=(0, 3),
+                   textcoords="offset points", ha="center", fontsize=6.5, color="#374151")
     a.axhline(0, color="#111827", lw=0.7)
-    a.set_ylim(top=max(r[2]["hi"] for r in rows) + 2.5)
-    b.plot(x, [r[3]["p90"] for r in rows], color=GRAY, marker="o", ms=5, lw=1.4, label="vLLM FCFS (C0a)")
-    b.plot(x, [r[4]["p90"] for r in rows], color=BLUE, marker="D", ms=5, lw=1.4, label="Z' (C0b)")
-    ticks = [f"{r[0]}\n{r[1]}" for r in rows]
-    for ax, t, yl in ((a, "(a) mean seconds saved per task by Z', 95% CI", "seconds saved vs vLLM FCFS"),
-                      (b, "(b) 90th percentile", "p90 completion time (s)")):
+    a.set_ylim(top=max(r[1]["hi"] for r in rows) + 2.5)
+    b.plot(x, [r[2]["p90"] for r in rows], color=GRAY, marker="o", ms=5, lw=1.4, label="vLLM")
+    b.plot(x, [r[3]["p90"] for r in rows], color=BLUE, marker="D", ms=5, lw=1.4, label="Ours")
+    ticks = [r[0] for r in rows]
+    for ax, t, yl in ((a, "(a) Mean seconds saved per task (95% CI)", "seconds saved vs vLLM"),
+                      (b, "(b) 90th percentile", "completion time (s)")):
         ax.set_xticks(x, ticks)
-        ax.set_xlabel("KV cache size (tokens)")
+        ax.set_xlabel("GPU memory for KV cache (tokens)")
         ax.set_ylabel(yl)
         ax.set_title(t, loc="left")
         ax.grid(axis="y", lw=0.4, color="#e5e7eb")

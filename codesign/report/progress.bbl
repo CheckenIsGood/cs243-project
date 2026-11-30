@@ -1,4 +1,4 @@
-\begin{thebibliography}{11}
+\begin{thebibliography}{16}
 \providecommand{\natexlab}[1]{#1}
 \providecommand{\url}[1]{\texttt{#1}}
 \expandafter\ifx\csname urlstyle\endcsname\relax
@@ -18,6 +18,29 @@ Gittins, J.~C.
 \newblock Bandit processes and dynamic allocation indices.
 \newblock \emph{Journal of the Royal Statistical Society: Series B},
   41\penalty0 (2):\penalty0 148--177, 1979.
+
+\bibitem[Jaillet et~al.(2025)Jaillet, Jiang, Mellou, Molinaro, Podimata, and
+  Zhou]{jaillet2025online}
+Jaillet, P., Jiang, J., Mellou, K., Molinaro, M., Podimata, C., and Zhou, Z.
+\newblock Online scheduling for {LLM} inference with {KV} cache constraints.
+\newblock \emph{arXiv preprint arXiv:2502.07115}, 2025.
+
+\bibitem[Kim et~al.(2024)Kim, Moon, Tabrizi, Lee, Mahoney, Keutzer, and
+  Gholami]{kim2024llmcompiler}
+Kim, S., Moon, S., Tabrizi, R., Lee, N., Mahoney, M.~W., Keutzer, K., and
+  Gholami, A.
+\newblock An {LLM} compiler for parallel function calling.
+\newblock In \emph{Proceedings of the 41st International Conference on Machine
+  Learning (ICML)}, 2024.
+
+\bibitem[Kwon et~al.(2023)Kwon, Li, Zhuang, Sheng, Zheng, Yu, Gonzalez, Zhang,
+  and Stoica]{kwon2023vllm}
+Kwon, W., Li, Z., Zhuang, S., Sheng, Y., Zheng, L., Yu, C.~H., Gonzalez, J.~E.,
+  Zhang, H., and Stoica, I.
+\newblock Efficient memory management for large language model serving with
+  {PagedAttention}.
+\newblock In \emph{Proceedings of the 29th Symposium on Operating Systems
+  Principles (SOSP)}, 2023.
 
 \bibitem[Li et~al.(2025)Li, Mang, He, Zhang, Mao, Chen, Cheung, Gonzalez, and
   Stoica]{li2025continuum}
@@ -47,6 +70,13 @@ Megow, N. and Vredeveld, T.
 \newblock \emph{Mathematics of Operations Research}, 39\penalty0 (4):\penalty0
   1297--1310, 2014.
 
+\bibitem[M{\"o}hring et~al.(1999)M{\"o}hring, Schulz, and
+  Uetz]{mohring1999approximation}
+M{\"o}hring, R.~H., Schulz, A.~S., and Uetz, M.
+\newblock Approximation in stochastic scheduling: The power of {LP}-based
+  priority policies.
+\newblock \emph{Journal of the ACM}, 46\penalty0 (6):\penalty0 924--942, 1999.
+
 \bibitem[{Qwen Team}(2025)]{qwen3}
 {Qwen Team}.
 \newblock {Qwen3} technical report.
@@ -57,6 +87,12 @@ Megow, N. and Vredeveld, T.
 Shahout, R., Liang, C., Xin, S., Lao, Q., Cui, Y., Yu, M., and Mitzenmacher, M.
 \newblock Fast inference for augmented large language models.
 \newblock \emph{arXiv preprint arXiv:2410.18248}, 2024.
+
+\bibitem[Skutella \& Uetz(2005)Skutella and Uetz]{skutella2005stochastic}
+Skutella, M. and Uetz, M.
+\newblock Stochastic machine scheduling with precedence constraints.
+\newblock \emph{SIAM Journal on Computing}, 34\penalty0 (4):\penalty0 788--802,
+  2005.
 
 \bibitem[Smith(1956)]{smith1956various}
 Smith, W.~E.

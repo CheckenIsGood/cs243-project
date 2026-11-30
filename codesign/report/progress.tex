@@ -1,195 +1,212 @@
 \documentclass{article}
-\usepackage[T1]{fontenc}
+\usepackage[T1]{fontenc} % XeTeX/Tectonic: needed so icml2025's Times fonts (incl. bold/italic) load
 \usepackage{microtype}
 \usepackage{graphicx}
 \usepackage{booktabs}
 \usepackage{hyperref}
 \usepackage{amsmath,amssymb,amsthm}
 \usepackage{tikz}
+
 \usetikzlibrary{arrows.meta,positioning,fit}
 \usepackage[accepted]{icml2025}
 \newtheorem{theorem}{Theorem}
 \newtheorem{lemma}{Lemma}
 \newtheorem{proposition}{Proposition}
 \newcommand{\OPT}{\mathrm{OPT}}
-\newcommand{\sig}{$^{*}$}
-\icmltitlerunning{Scheduling LLM Agents under KV-Cache Pressure (Progress Report, Nov 30)}
+\icmltitlerunning{Scheduling LLM Agents under KV-Cache Pressure (Progress Report)}
 
-\raggedbottom
 \renewcommand{\dbltopfraction}{0.9}
 \renewcommand{\topfraction}{0.9}
 \renewcommand{\textfraction}{0.1}
 \setcounter{dbltopnumber}{3}
 \setcounter{topnumber}{3}
+
 \begin{document}
 \twocolumn[
-\icmltitle{Provably Good Scheduling of LLM Agents under KV-Cache Pressure:\\Progress Report (internal, Nov 30)}
+\icmltitle{Provably Good Scheduling of LLM Agents under KV-Cache Pressure}
 \begin{icmlauthorlist}
 \icmlauthor{Stephen Gwon}{h}
 \icmlauthor{Eric Sui}{h}
 \icmlauthor{Jonathan Wu}{h}
 \end{icmlauthorlist}
-\icmlaffiliation{h}{Harvard University, CS 243 (Fall 2026). Internal progress report for the group, covering
-everything done up to Nov 30; not submitted}
+\icmlaffiliation{h}{Harvard University, CS 243 (Fall 2026). Progress report (Nov 30), internal}
 \icmlcorrespondingauthor{Stephen Gwon}{stephengwon@gmail.com}
-\icmlkeywords{LLM serving, agents, scheduling, KV cache}
+\icmlkeywords{LLM serving, agents, scheduling, KV cache, approximation algorithms}
 \vskip 0.3in
 ]
 \printAffiliationsAndNotice{}
 
 \begin{abstract}
-LLM agents alternate between model calls and tool calls, and many agents share one GPU whose KV-cache memory is
-scarce. We schedule whole agent tasks rather than individual requests, using a task index $Z'$ that charges each
-task for its GPU work, the memory it holds over time, and the recomputation its preemptions cause. Serving tasks in
-order of $Z'$ is within a constant factor of the optimal policy (given $3\times$ engine speed and extra memory). We
-built it into vLLM without forking it, extended it with aging (no starvation, with a matching theorem) and with a
-learned predictor for agents that decide their own length, and evaluated it on Qwen3-8B on A40 GPUs. On average
-completion time it beats stock vLLM and re-implementations of the ordering rules of Continuum, Autellix and LAMPS
-on every workload we ran: by 10.6\,s per task on our base workload, 17.2\,s with unknown task lengths, and
-38.9\,s ($-45\%$) on a long-output workload, where its memory terms and its full preemptive admission rule (with
-CPU KV offloading) pay off. The cost is concentrated on the longest tasks, which can finish later than under
-vLLM, and the 90th percentile improves much less than the mean.
+LLM agents alternate between model calls and tool calls of unpredictable length, and many agents share one GPU.
+When KV-cache memory is scarce, the order in which the engine serves agents decides how long every task takes. We
+derive a \emph{task index} $Z'$ that ranks whole agent tasks by their cost to the GPU, including the memory they
+hold over time and the recomputation that preemption causes, and prove that serving tasks in this order is within
+a constant factor of the optimal policy. Since the midterm we extended the index with aging, which provably
+prevents starvation, and with a learned predictor for agents that decide their own length, and we ran six
+experiments on Qwen3-8B on A40 GPUs. Under memory pressure, the index beats stock vLLM and our re-implementations
+of the Continuum, Autellix and LAMPS orderings on average task completion time: by 10.6\,s per task on the midterm
+workload, by 17.2\,s when task lengths are unknown (83\% of what an oracle achieves), and by 38.9\,s ($-45\%$) when
+some agents write long outputs, where the index's memory terms and the preemptive admission rule of our theorem,
+made cheap by CPU KV offloading, both pay off. The gain is paid for by the longest tasks, which can finish later
+than under vLLM, and the 90th percentile improves much less than the mean.
 \end{abstract}
 
-% =====================================================================================================
-\section{Overview: what we did}
-\label{sec:overview}
+\section{Problem and summary}
+\label{sec:problem}
 
-\begin{enumerate}
-\item \textbf{A task index with a guarantee.} We modelled agent serving as scheduling task graphs with random tool
-delays on a batched engine with bounded KV memory, derived the index $Z'$, and proved that serving tasks in
-increasing $Z'$ is within a factor of 2 of optimal without memory limits and within a constant factor with KV
-memory (Section~\ref{sec:contrib}).
-\item \textbf{Two extensions with theory.} Aging, which protects long tasks from starvation; and a learned predictor
-and a Gittins index for agents whose length is unknown (Section~\ref{sec:ext}).
-\item \textbf{An implementation in vLLM} as a client layer plus a scheduler plug-in, with no fork of vLLM, which
-can also run our full preemptive admission rule with CPU KV offloading (Section~\ref{sec:impl}).
-\item \textbf{Baselines and ablations:} re-implementations of the ordering rules of Continuum, Autellix and LAMPS,
-and ablations that remove each term of $Z'$ (Section~\ref{sec:baselines}).
-\item \textbf{Six experiments} on Qwen3-8B / A40: the base workload with ablations and aging; KV memory sizes;
-agents of unknown length; arrival rates; aging on the predictor; and a long-output workload with preemption and
-CPU offload; plus the distance of each run from a lower bound on the optimum
-(Sections~\ref{sec:experiments}--\ref{sec:results}).
-\end{enumerate}
+An LLM agent task is a small program: it calls the model, calls tools (search, code, APIs) whose latency is long
+and random compared with a model step, often several in parallel~\cite{kim2024llmcompiler}, and calls the model
+again on the results~\cite{yao2023react}. A serving engine such as vLLM~\cite{kwon2023vllm} sees only the
+individual model calls and admits them first-come-first-served (FCFS). While an agent waits for a tool, its KV
+cache either occupies scarce GPU memory or is evicted and later recomputed. Under memory pressure only a few
+agents fit on the GPU at once, so the order in which tasks are served dominates latency, and per-request FCFS is a
+poor order: a task's latency is set by its \emph{last} model call, and a long task that arrives first blocks many
+short tasks behind it.
 
-% =====================================================================================================
-\section{Novel contributions}
-\label{sec:contrib}
+Agent-aware systems schedule whole programs with heuristics. Continuum~\cite{li2025continuum} pins an agent's KV
+cache with a time-to-live during tool calls and serves programs FCFS, Autellix~\cite{luo2025autellix} ranks
+programs by least attained service, and LAMPS~\cite{shahout2024lamps} ranks requests by memory use over time. None
+has a performance guarantee. Online algorithms for KV-constrained LLM scheduling~\cite{jaillet2025online} treat
+single requests, without tool calls, task graphs or random durations, and classical stochastic
+scheduling~\cite{mohring1999approximation,skutella2005stochastic} has no batching, KV memory or tool delays.
 
-\subsection{Model}
-A task $J$ arrives at time $r_J$ with weight $w_J$ and is a directed acyclic graph of LLM calls (\emph{nodes});
-tool calls are random delays on its edges. Node $y$ has a new prompt of $q_y$ tokens, $\rho_y$ tokens of context
-from earlier calls, and $X_y$ output tokens, so its peak KV footprint is $\ell_y = \rho_y + q_y + X_y$;
+\textbf{What we did.} This report covers the whole project to date. (1)~We modelled agent serving as scheduling
+task graphs with random tool delays on a batched engine with bounded KV memory, derived the index $Z'$, and proved
+two approximation guarantees for it (Section~\ref{sec:design}). (2)~We extended it in two directions, each with
+its own theory: \emph{aging}, which bounds how long any task can wait, and a \emph{learned predictor} and a
+\emph{Gittins index} for agents that decide their own length (Section~\ref{sec:ext}). (3)~We implemented all of it
+in vLLM without forking it, as a client layer and a scheduler plug-in; combined with vLLM's CPU KV offloading,
+the plug-in can run the full preemptive admission rule our theorem assumes (Section~\ref{sec:impl}). (4)~We
+compared it with stock vLLM, re-implementations of the Continuum, Autellix and LAMPS orderings, and ablations that
+remove each term of the index, in six experiments: the midterm workload, KV memory sizes, agents of unknown length,
+arrival rates, aging on the predictor, and a workload with long outputs; for two of them we also measured how far
+each run is from a lower bound on the optimum (Sections~\ref{sec:eval}--\ref{sec:results}).
+
+\section{Design}
+\label{sec:design}
+
+\textbf{Model.} A task $J$ arrives at time $r_J$ with weight $w_J$ and is a directed acyclic graph of LLM calls
+(nodes); tool calls are random delays on its edges. Node $y$ has a new prompt of $q_y$ tokens, $\rho_y$ tokens of
+context from earlier calls, and $X_y$ output tokens, so its peak KV footprint is $\ell_y = \rho_y + q_y + X_y$;
 $L_{\max}$ is the largest footprint. A batched step that decodes $B$ sequences and prefills $P$ tokens takes
 $a + cB + \alpha P$ seconds, and the KV cache holds $M'$ tokens. For Qwen3-8B on an A40 we measured
 $a = 27.8$\,ms, $c = 0.54$\,ms and $\alpha = 0.11$\,ms per token. The objective is the expected weighted sum of
-task completion times $\mathbb{E}[\sum_J w_J C_J]$; the benchmark $\OPT$ is the best non-anticipatory policy, which
-knows the distributions of tool delays but not their outcomes.
+task completion times, $\mathbb{E}[\sum_J w_J C_J]$. The benchmark $\OPT$ is the best non-anticipatory policy,
+which knows the distributions of tool delays but not their outcomes.
 
-\subsection{The task index $Z'$}
-Each task gets one number when it arrives:
+\textbf{The task index.} Each task gets one number when it arrives:
 \begin{equation}
-\begin{split}
-Z'_J = \sum_{y \in J} \Big[&\underbrace{\alpha(q_y+\rho_y)}_{\text{prefill}} + \underbrace{cX_y}_{\text{decode}}\\
-&+ \underbrace{\alpha(\ell_y + L_{\max})}_{\text{kick charge}} + \underbrace{a X_y \ell_y/M}_{\text{memory
-area}}\Big],
-\end{split}
+Z'_J = \sum_{y \in J} \Big[\alpha(q_y+\rho_y) + cX_y + \alpha(\ell_y + L_{\max}) + \frac{a X_y \ell_y}{M}\Big],
 \label{eq:z}
 \end{equation}
-with $M = M' - L_{\max}$. Tasks are served in increasing order of $Z'_J/w_J$. Each term is the most that one node
-of $J$ can delay lower-ranked tasks through one resource:
-\begin{itemize}
-\item \textbf{Prefill, $\alpha(q_y + \rho_y)$:} GPU time to process the node's new prompt and to recompute its
-context. Our policy frees a task's KV while it waits for a tool, so the next call recomputes the $\rho_y$ context
-tokens. \emph{Inspiration:} InferCept~\cite{abhyankar2024infercept} showed that keeping, discarding or swapping
-KV during tool calls is the central cost trade-off in augmented LLM serving.
-\item \textbf{Decode, $cX_y$:} the GPU time of generating $X_y$ tokens. In a batch of $B$ sequences a step costs
-$a + cB$, so with a full batch of $m = a/c$ sequences each token costs $a/m = c$. This is the ``processing time''
-of classical scheduling once batching is accounted for.
-\item \textbf{Kick charge, $\alpha(\ell_y + L_{\max})$:} the recomputation the node's arrival can cause by
-preempting (``kicking'') lower-ranked requests to make room for itself. We prove that the kicked requests always
-total less than $\ell_y + L_{\max}$ tokens (Lemma~\ref{lem:kick}), so each kick is charged to the arrival that
-caused it. This term has no classical counterpart; it comes from our analysis.
-\item \textbf{Memory area, $aX_y\ell_y/M$:} the node holds up to $\ell_y$ tokens of KV for its $aX_y$ seconds of
-decoding. Memory is a second resource: by time $t$ at most $Mt$ token-seconds can have been held.
-\emph{Inspiration:} LAMPS~\cite{shahout2024lamps} ranks requests by memory consumed over time; here the same
-quantity appears in a lower bound on $\OPT$.
-\end{itemize}
-The ordering is Smith's rule~\cite{smith1956various} (weighted shortest processing time) applied to a cost that
-includes memory and preemption. Its preemptive online version is a 2-approximation for single
-jobs~\cite{megow2004online}, which is the starting point of our first theorem.
+where $M = M' - L_{\max}$, and tasks are served in increasing order of $Z'_J/w_J$. Each of the four terms bounds
+one way in which a node of $J$ can delay lower-ranked tasks.
 
-\subsection{Guarantees}
+The first term, $\alpha(q_y + \rho_y)$, is the node's \emph{prefill work}: the GPU time to process its new prompt
+and to recompute the context of earlier calls. Our policy frees a task's KV while it waits for a tool, so every
+call pays to rebuild its context. The trade-off between keeping, discarding and swapping KV during tool calls was
+identified by InferCept~\cite{abhyankar2024infercept}; in our model discarding is the default, and keeping KV is
+an optimization that the guarantee tolerates. The second term, $cX_y$, is the node's \emph{decode work}. A step
+that decodes $B$ sequences costs $a + cB$, so when the batch is full ($B = a/c$) each generated token costs $c$
+seconds of GPU time; this is the processing time of classical scheduling, corrected for batching. The third term,
+$\alpha(\ell_y + L_{\max})$, is a \emph{preemption charge}: when the node arrives, admitting it may force the engine
+to preempt (``kick'') lower-ranked requests, whose KV is then discarded and recomputed. We show that the kicked
+requests always total less than $\ell_y + L_{\max}$ tokens (Lemma~\ref{lem:kick}), so every kick can be charged to
+the arrival that caused it. This term has no classical counterpart; it comes from our analysis. The fourth term,
+$aX_y\ell_y/M$, is the node's \emph{memory-time area}: it holds up to $\ell_y$ tokens of KV during its $aX_y$
+seconds of decoding, and the KV cache can hold at most $M$ token-seconds per second, so memory is a second resource
+that a task consumes. LAMPS ranks requests by the same kind of quantity; in our analysis it appears in a lower bound
+on $\OPT$. Ranking by $Z'_J/w_J$ is Smith's rule~\cite{smith1956various}, the optimal order for one machine,
+applied to a cost that includes memory and preemption. Table~\ref{tab:z} gives the index for the task shapes of our
+base workload.
+
+\begin{table}[t]
+\caption{The index $Z'$ (seconds) and its four terms for each task shape of the base workload at 16k tokens of KV
+memory ($L_{\max} = 8{,}184$, $M = 7{,}816$), from the token-count estimates used by the client.}
+\label{tab:z}
+\centering
+\small
+\begin{tabular}{lccccc}
+\toprule
+Task & Prefill & Decode & Preempt & Area & $Z'$ \\
+\midrule
+Fan-out, 2 & 0.26 & 0.10 & 2.15 & 0.63 & 3.14 \\
+Fan-out, 4 & 0.49 & 0.10 & 2.38 & 1.08 & 4.05 \\
+Fan-out, 8 & 0.94 & 0.10 & 2.83 & 1.99 & 5.87 \\
+ReAct, 2   & 0.42 & 0.09 & 3.24 & 0.79 & 4.54 \\
+ReAct, 4   & 1.32 & 0.14 & 6.02 & 2.28 & 9.76 \\
+ReAct, 6   & 2.72 & 0.19 & 9.30 & 4.52 & 16.73 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Guarantees.}
 \begin{theorem}[no memory limit]
 \label{thm:nomem}
-For task graphs with known node sizes and arbitrary random tool delays on $m$ parallel machines, serving tasks in
-decreasing order of $w_J/W_J$ ($W_J$ the total work of $J$) gives $\mathbb{E}[\sum w_J C_J] \le 2\,\OPT$.
+For task graphs with known node sizes and arbitrary random tool delays on $m$ parallel machines, the online
+preemptive policy that serves tasks in decreasing order of $w_J/W_J$, where $W_J$ is the total work of $J$,
+satisfies $\mathbb{E}[\sum w_J C_J] \le 2\,\OPT$.
 \end{theorem}
 \begin{theorem}[batched engine with KV memory]
 \label{thm:kv}
 Suppose token counts are known when a task arrives. Let policy $P$ serve tasks in increasing order of $Z'_J/w_J$,
-admit the longest priority prefix of ready requests whose footprints fit in $M'$, kick the lower-ranked running
-requests that no longer fit, and free KV during tool waits. On the fluid engine at $3\times$ speed,
+admit the longest priority prefix of ready requests whose footprints fit in $M'$, preempt the lower-priority
+requests that no longer fit, and evict KV during tool waits. On the fluid engine at $3\times$ speed,
 $\mathbb{E}[\sum w_J C_J] \le (1 + \beta + 2\lambda)\,\OPT$, where $\OPT$ runs at speed 1 with memory $M$,
 $\beta = \max_y \alpha\rho_y/(\alpha q_y + aX_y)$ is the largest share of recomputed context, and
-$\lambda = \max_J Z'_J/(\sigma_J + A_J/M)$ compares each task's index with its GPU work $\sigma_J$ and memory area
-$A_J$.
+$\lambda = \max_J Z'_J/(\sigma_J + A_J/M)$ compares each task's index with its GPU work $\sigma_J$ and memory-time
+area $A_J$.
 \end{theorem}
-\textbf{Proof idea} (full proofs in Appendix~\ref{app:proofs}). (1)~\emph{A pathwise bound.} Walk backwards along
-the chain of calls that finished $J$ last. At every instant one of $J$'s nodes runs, or the prefill server works
-for higher-ranked tasks (including recomputation after kicks, charged to the kicker), or every decode slot serves
-higher-ranked tasks, or memory is full of higher-ranked tasks. Summing gives $C_J \le r_J + CP'_J + \sum_{K\preceq
-J} Z'_K$ on every realization of the tool delays. (2)~\emph{Two lower bounds on $\OPT$}: each task's critical path,
-and Smith's rule on GPU work plus memory area. (3)~Since $Z'_K \le \lambda(\sigma_K + A_K/M)$, Smith's rule on
-$Z'$ costs at most $\lambda$ times Smith's rule on the lower bound. The speed 3 comes from emulating a separate
-prefill server and decode machines on one engine.
-
-Theorem~\ref{thm:nomem} extends Megow and Schulz~\cite{megow2004online} to task graphs with random tool delays;
-the factor 2 is tight. Theorem~\ref{thm:kv} is new. For our base workload at 16k tokens, $\beta = 0.36$,
-$\lambda = 4.05$ and the constant is 9.5; on 200 small instances checked exactly, the policy stays within 1.45 of
-the lower bounds used in the proof. To our knowledge this is the first scheduling policy for agent serving with
-a provable approximation guarantee.
+Theorem~\ref{thm:nomem} extends Megow and Schulz~\cite{megow2004online} to task graphs with random tool delays,
+and the factor 2 is tight. Theorem~\ref{thm:kv} is new. Both proofs (Appendix~\ref{app:proofs}) have the same
+shape. First, for every outcome of the tool delays, we bound each task's completion time: trace back the chain of
+calls that finished last, and observe that at every instant either one of these calls is running, or the GPU is
+busy with work of higher-ranked tasks (including recomputation caused by their kicks), or memory is full of
+higher-ranked tasks. This gives $C_J \le r_J + (\text{critical path of } J) + \sum_{K \text{ ranked above } J}
+Z'_K$. Second, $\OPT$ cannot finish a task before its critical path, and cannot finish tasks faster than Smith's
+rule on their GPU work plus memory area. Since each $Z'_K$ is at most $\lambda$ times that work and area, the two
+bounds combine into the constant. The $3\times$ speed comes from emulating a separate prefill server and decode
+machines on one engine; we do not know whether it is necessary. For our base workload at 16k tokens,
+$\beta = 0.36$, $\lambda = 4.05$ and the constant is 9.5, but on 200 small instances checked exactly the policy
+stays within a factor of 1.45 of the lower bounds used in the proof. To our knowledge this is the first scheduling
+policy for agent serving with a provable approximation guarantee.
 
 \subsection{Extensions}
 \label{sec:ext}
 
-\textbf{(a) Aging.} Ranking by cost makes the largest tasks wait, and in principle a stream of small tasks could
-starve a large one forever. Aging gives task $J$ the priority $r_J + \gamma Z'_J/w_J$ (smaller first), which
-interpolates between task-level FCFS ($\gamma = 0$) and the index ($\gamma\to\infty$). We proved three results
-(Appendix~\ref{app:aging}):
-\begin{itemize}
-\item \emph{No starvation.} A task can be overtaken only by tasks that arrive within $\gamma Z'_J/w_J$ seconds
-after it, and its completion time has an explicit bound. In an exact check, a stream of small tasks delays a large
-one by up to 171 time units under the index and by at most 40 under aging ($\gamma = 1$), for every stream length.
-\item \emph{A performance bound.} $\mathbb{E}[\sum w_J C_J] \le [1 + \beta + 2\lambda + \min\{2(\mathbb{E}\Gamma -
-1)\lambda,\ \mathbb{E}N/\gamma\}]\,\OPT$, i.e., Theorem~\ref{thm:kv} plus an excess that vanishes like $1/\gamma$.
-$\Gamma$ and $N$ measure how far aging departs from the index order.
-\item \emph{A matching lower bound.} For every fixed $\gamma$ there are instances with
-$\mathrm{ALG}/\OPT \ge (2k+1)/(3(2\gamma+1))$ for any $k$, so some excess term is unavoidable.
-\end{itemize}
+\textbf{Aging.} Ranking by cost makes the largest tasks wait, and a steady stream of small tasks could in principle
+delay a large one forever. We give task $J$ the priority $r_J + \gamma Z'_J/w_J$ (smaller is served first), which
+moves from task-level FCFS ($\gamma = 0$) to the index ($\gamma \to \infty$). A later task $K$ is served before $J$
+only if it arrives less than $\gamma(Z'_J/w_J - Z'_K/w_K) \le \gamma Z'_J/w_J$ seconds after $J$. We proved three
+results (Appendix~\ref{app:aging}). First, \emph{no starvation}: since only tasks arriving in that window can
+overtake $J$, its completion time has an explicit bound that does not grow with later arrivals. In an exact check,
+a stream of small tasks delays a large one by up to 171 time units under the index and by at most 40 under aging
+with $\gamma = 1$, however long the stream. Second, \emph{a graceful loss}: the guarantee of
+Theorem~\ref{thm:kv} holds with an additional term that measures how often aging serves tasks out of index order,
+and that term shrinks like $1/\gamma$, recovering Theorem~\ref{thm:kv} as $\gamma \to \infty$. Third, the
+additional term \emph{cannot be removed}: for every fixed $\gamma$ there are arrival patterns (a backlog of large
+tasks followed by many small ones) on which aging is worse than $\OPT$ by a factor that grows without bound.
 
-\textbf{(b) Agents that decide their own length.} $Z'$ assumes the client knows each task's structure. Real agents
-stop when they have an answer. We replace the known structure with a distribution of the number of calls, learned
-online per agent type, and recompute the priority at every call: either the \emph{expected remaining $Z'$} (the
-predictor, Pz) or a \emph{Gittins index}~\cite{gittins1979bandit} (Pg), the expected cost of the next $j$ calls
-divided by the probability of finishing within them, minimized over $j$. We proved that the Gittins
-2-approximation of Megow and Vredeveld~\cite{megow2014tight} extends to chain tasks with random tool delays and a
-\emph{random number of nodes} (Appendix~\ref{app:gittins}); this is in the machine model, without KV memory. The
-predictor has no guarantee, and an exact instance shows it can be strictly worse (Gittins $= \OPT = 31.5$,
-predictor $33$, a fixed priority $36$), but in our experiments the two tie.
+\textbf{Agents that decide their own length.} $Z'$ assumes the client knows each task's structure: how many calls
+it will make and how large they are. Real agents stop when they have an answer. We replace the known structure with
+a distribution of the number of calls, learned online for each agent type from finished tasks, and recompute the
+task's priority before each call from the progress it has made. We use two priorities. The \emph{predictor} ranks a
+task by its expected remaining $Z'$. The \emph{Gittins index}~\cite{gittins1979bandit} asks, for each $j$, what the
+next $j$ calls of the task are expected to cost per unit of probability that the task finishes within them, and
+ranks the task by the best such ratio; it favours tasks that are likely to finish soon even if they might run long.
+Megow and Vredeveld~\cite{megow2014tight} showed that the Gittins policy is a 2-approximation for jobs of random
+size. We extended their result to chains of calls with random tool delays and a random number of calls, which is
+exactly the situation of a self-terminating agent (Appendix~\ref{app:gittins}). This result is for parallel
+machines without KV memory; the version with KV memory is open. The predictor has no guarantee, and an exact
+instance shows it can be strictly worse than Gittins (optimal and Gittins 31.5, predictor 33, a fixed priority 36);
+in our experiments, however, the two perform the same.
 
-\textbf{(c) Preemption without recomputation.} Theorem~\ref{thm:kv} needs preemptive admission, which in stock vLLM
-throws away a kicked request's KV. We run it with vLLM's CPU KV offloading, so a kicked request's blocks can be
-reloaded instead of recomputed (Section~\ref{sec:impl}).
+\textbf{Cheap preemption.} Theorem~\ref{thm:kv} needs preemptive admission, and in vLLM a preempted request loses
+its KV and recomputes its whole context, which made the preemptive rule slower than plain priority ordering at the
+midterm. vLLM's CPU KV offloading keeps a copy of evicted KV blocks in CPU memory, so a preempted request can
+reload its context instead of recomputing it. We evaluate the full policy with offloading in
+Section~\ref{sec:results} (E6).
 
-\textbf{(d) A workload where memory binds.} With short outputs, the memory terms of $Z'$ have nothing to act on.
-We built a long-output workload in which some agents write 768-token reports, so that GPU work and memory held
-disagree (Section~\ref{sec:experiments}).
-
-\textbf{(e) Distance from the optimum.} A script that computes, from the run logs, a lower bound on $\OPT$ for each
-run, to test how pessimistic the proven constant is.
-
-% =====================================================================================================
 \section{Implementation}
 \label{sec:impl}
 
@@ -200,460 +217,305 @@ run, to test how pessimistic the proven constant is.
   box/.style={draw, rounded corners=2pt, align=center, inner sep=3pt, minimum height=8mm},
   ours/.style={box, fill=blue!8, draw=blue!60!black},
   arr/.style={-{Stealth[length=2mm]}, thick}]
-\node[box] (agents) {Agent runtime\\(fan-out, ReAct,\\report)};
-\node[ours, right=of agents] (client) {Client layer:\\priority per call\\($Z'$, aging, predictor)};
-\node[ours, right=of client] (sched) {vLLM scheduler\\plug-in (stock or\\prefix + kicks)};
-\node[box, below=5mm of agents] (tools) {Search tool\\(BM25, injected\\delays)};
-\node[box, below=5mm of sched] (engine) {vLLM engine\\+ KV cache\\(+ CPU offload)};
+\node[box] (agents) {Agent tasks\\(fan-out, ReAct,\\report)};
+\node[ours, right=of agents] (client) {Client layer:\\priority of\\every call};
+\node[ours, right=of client] (sched) {vLLM scheduler\\plug-in};
+\node[box, below=5mm of agents] (tools) {Tools\\(search)};
+\node[box, below=5mm of sched] (engine) {Batched engine\\+ KV cache\\(+ CPU offload)};
 \draw[arr] (agents) -- (client);
 \draw[arr] (client) -- (sched);
 \draw[arr] (sched) -- (engine);
 \draw[arr, {Stealth[length=2mm]}-{Stealth[length=2mm]}] (agents) -- node[right]{tool calls} (tools);
 \end{tikzpicture}}
-\caption{System. Shaded boxes are ours. The client attaches a priority to every model call; the plug-in, loaded
-with \texttt{--scheduler-cls}, applies it inside vLLM~0.32. No vLLM code is modified.}
+\caption{Implementation. The client layer computes a priority for every model call; a scheduler plug-in loaded with
+\texttt{--scheduler-cls} applies it inside vLLM~0.32. Shaded boxes are ours; no vLLM code is modified.}
 \label{fig:design}
 \end{figure}
 
-\textbf{Agent runtime} (\texttt{src/deadline\_agent}). Agents answer multi-hop HotpotQA
-questions~\cite{yang2018hotpotqa} with a search tool (BM25 over HotpotQA paragraphs; results up to about 1{,}000
-tokens). Three shapes:
-\emph{fan-out} (a planning call, $N$ parallel searches, a final answer call),
-\emph{ReAct}~\cite{yao2023react} (a sequence of reason-and-search calls, then an answer), and
-\emph{report} (plan, 2 or 4 searches, then a report of exactly 768 tokens, forced with vLLM's \texttt{min\_tokens}
-$=$ \texttt{max\_tokens}). Tool latency is injected: uniform on 0.5--4\,s with probability 0.7 and on 4--12\,s
-otherwise, drawn from a hash of (task, query, occurrence), so every scheduler sees the same delays for the same
-calls. Tasks arrive as a Poisson process over a 90\,s trace. Two modes matter for the experiments:
-\emph{fixed-structure} agents run exactly a preset number of searches; \emph{self-terminating} agents decide their
-own (ReAct may answer after any search, up to 8; the fan-out planner chooses 1--8 queries). Because greedy decoding
-is not batch-invariant, about 10\% of self-terminating ReAct tasks make a different number of searches from run to
-run; a \emph{replay} mode forces each task to make exactly the number of searches it made in a reference run, so
-that every scheduler does identical work.
+The system (Figure~\ref{fig:design}) needs no fork of vLLM and has three parts.
 
-\textbf{Client layer} (\texttt{src/codesign/client.py}, 250 lines). For every model call it computes a priority
-and sends it as vLLM's request priority (integer milliseconds, smaller first), together with the task id. $Z'$ is
-computed once, at release, from per-shape token-count estimates (prompt sizes, 1{,}000 tokens per search result,
-maximum output lengths) and the measured $a$, $c$, $\alpha$. Every policy in Section~\ref{sec:baselines} is a rule
-in this layer. The predictor keeps, per agent type, counts of the observed number of searches $N$ (updated when a
-task finishes), reads a task's progress from its prompt, and recomputes the expected remaining $Z'$ or the Gittins
-index before each call.
+\textbf{Agents.} Agents answer multi-hop HotpotQA questions~\cite{yang2018hotpotqa} with a search tool over
+HotpotQA paragraphs (BM25 retrieval, results of up to about 1{,}000 tokens). They come in three shapes. A
+\emph{fan-out} agent makes a plan, issues several searches in parallel, and answers from the results. A
+\emph{ReAct} agent alternates reasoning and one search at a time, then answers. A \emph{report} agent searches
+like a fan-out agent and then writes a report of exactly 768 tokens. Tool latency is simulated: uniform on
+0.5--4\,s with probability 0.7 and on 4--12\,s otherwise, drawn from a hash of the task, the query and its
+occurrence, so that every scheduler sees the same delay for the same call. Agents run in one of two modes. In the
+midterm workload the number of searches is fixed in advance. In the \emph{self-terminating} mode the agent decides:
+a ReAct agent may answer after any search (at most 8), and a fan-out planner chooses 1 to 8 searches. Greedy
+decoding is not exactly reproducible under batching, so about 10\% of self-terminating ReAct tasks make a
+different number of searches from run to run. To compare schedulers on identical work, a \emph{replay} mode makes
+each task perform exactly the number of searches it made in a reference run.
 
-\textbf{Scheduler plug-in} (\texttt{src/codesign/vllm\_sched.py}, 360 lines). A subclass of vLLM~0.32's scheduler,
-loaded with \texttt{--scheduler-cls} and \texttt{--scheduling-policy priority}. Admission has two modes.
-\emph{Stock}: vLLM's own priority scheduler, which serves waiting requests in priority order but never preempts a
-running request to admit a waiting one. \emph{Prefix} (Theorem~\ref{thm:kv}'s rule): each step, take the longest
-prefix of requests in priority order whose reservations (prompt plus maximum output) fit in the KV cache, stop at
-the first that does not fit, kick running requests outside the prefix through vLLM's own preemption path, and hide
-waiting requests outside it. The decision is a pure function of plain tuples, unit-tested on CPU without vLLM. The
-plug-in also implements KV pinning with a time-to-live for the Continuum-like baseline, and logs counters (steps,
-kicks, vLLM's own preemptions).
+\textbf{Client layer} (250 lines of Python). Before each model call, it computes the task's priority and sends it
+with the request as vLLM's request priority (smaller is served first). For $Z'$, the priority is computed once, when
+the task arrives, from per-shape token-count estimates (prompt sizes, 1{,}000 tokens per search result, the maximum
+output lengths) and the measured $a$, $c$ and $\alpha$. For the predictor and the Gittins index, the layer keeps,
+for each agent type, a histogram of how many searches finished tasks made, reads how far the current task has
+progressed from its prompt, and recomputes the priority before each call. Every baseline is also a priority rule in
+this layer, so all policies share the rest of the system.
 
-\textbf{CPU offload.} vLLM~0.32's native KV offloading (16\,GB of CPU memory; flags in
-Appendix~\ref{app:configs}) copies KV blocks to CPU memory and loads them back on a later prefix hit. It works unchanged with our plug-in, so a kicked request can reload its context instead of recomputing it.
+\textbf{Scheduler plug-in} (360 lines). A subclass of vLLM~0.32's scheduler, loaded with the
+\texttt{--scheduler-cls} option. In \emph{stock admission} it leaves admission to vLLM, which admits waiting requests
+in priority order but never preempts a running request to admit a waiting one. In \emph{full admission} it
+implements policy $P$ of Theorem~\ref{thm:kv}: at every step it takes the longest prefix of requests, in priority
+order, whose reserved memory (prompt plus maximum output) fits in the KV cache; requests outside the prefix wait, and
+running ones are preempted through vLLM's own preemption path. The decision is a pure function, unit-tested
+without a GPU. The plug-in also pins KV with a time-to-live for the Continuum-like baseline. For CPU offloading we
+use vLLM's built-in connector with 16\,GB of CPU memory; it needs no changes to our code.
 
-\textbf{Serving setup.} Qwen3-8B~\cite{qwen3} in bf16 on NVIDIA A40 GPUs (48\,GB), one vLLM server per GPU, prefix
-caching on, maximum sequence length 12{,}288. To create the memory pressure of a busy multi-tenant server, the KV
-cache is capped at 1{,}000 blocks of 16 tokens (16k tokens; full capacity is 167k).
+\section{Evaluation setup}
+\label{sec:eval}
 
-\textbf{Experiment harness and statistics.} Each pod runs two servers (one per GPU); a round runs two
-configurations side by side on the same seed, and the GPU assignment is swapped on odd seeds. A \emph{seed} fixes
-arrivals, task mix, questions and tool delays, so configurations are compared task by task. We report seconds
-saved per task, paired by (seed, task), with a 95\% confidence interval from a two-level bootstrap (resample
-seeds, then tasks within each seed); $^{*}$ marks intervals that exclude 0. Every figure is computed from the raw
-per-task logs, includes every task, and is backed by a data file listing every plotted number
-(Appendix~\ref{app:files}).
+We serve Qwen3-8B~\cite{qwen3} in bf16 with vLLM~0.32, one server per NVIDIA A40 GPU (48\,GB), with prefix caching
+on. To emulate the memory pressure of a busy multi-tenant server, we cap the KV cache at 16k tokens (full capacity:
+167k) unless stated otherwise. Tasks arrive as a Poisson process over 90\,s. Each \emph{seed} fixes the arrival
+times, the questions and the tool delays, and all schedulers see the same seeds, so comparisons are paired task by
+task. We report task completion time, from arrival to final answer, and the seconds saved per task relative to
+vLLM, with 95\% confidence intervals from a two-level bootstrap that resamples seeds and then tasks, so they include
+run-to-run variation. Two configurations run side by side on the two GPUs of a machine, and their GPU assignment is
+swapped between seeds. The figures include every task of every run; the numbers behind them are listed in
+\texttt{report/figs/progress\_fig\_data.json}.
 
-% =====================================================================================================
-\section{Baselines and ablations}
-\label{sec:baselines}
+\textbf{Baselines.} All baselines are priority rules in our client layer and use vLLM's stock admission; they
+reproduce the ordering of each system, not the complete system. \emph{vLLM}: the stock scheduler, requests FCFS.
+\emph{Continuum-like}~\cite{li2025continuum}: tasks served in arrival order, with each task's KV pinned during tool
+calls for a time-to-live. \emph{Task FCFS}: the same order without pinning, which separates Continuum's order from
+its pinning. \emph{Autellix-like}~\cite{luo2025autellix}: tasks ranked by the service they have received so far
+(least first). \emph{LAMPS-like}~\cite{shahout2024lamps}: requests ranked by their memory-time area. At the midterm,
+the Autellix-like baseline ran with our preemptive admission, which hurt it; here it uses stock admission like the
+others.
 
-All policies run through the same client and plug-in, so they differ only in the rule being tested. The baselines
-re-implement each system's \emph{ordering rule} inside our harness; they are not the full systems.
+\textbf{Our policies and ablations.} \emph{Ours} is $Z'$ on stock admission. \emph{Ours + full admission} adds the
+preemptive admission of Theorem~\ref{thm:kv}, and \emph{+ CPU offload} adds vLLM's CPU KV offloading.
+\emph{Ours + aging} uses $r_J + \gamma Z'_J/w_J$. For self-terminating agents, \emph{predictor} and \emph{Gittins
+index} are as in Section~\ref{sec:ext}, \emph{no predictor} computes $Z'$ as if every task made the maximum of 8
+searches (what $Z'$ can do without knowing the length), and the \emph{oracle} is the predictor told each task's true
+length (the best any predictor could do). Two ablations remove terms of $Z'$: \emph{without kick term} drops the
+preemption charge, and \emph{GPU work only} keeps only the prefill and decode terms, i.e., smallest task first.
 
-\begin{table}[t]
-\caption{Policies compared. ``Stock'' admission is vLLM's own priority scheduler; ``prefix'' is
-Theorem~\ref{thm:kv}'s admission with kicks.}
-\label{tab:policies}
-\centering
-\footnotesize
-\begin{tabular}{@{}lp{0.55\columnwidth}@{}}
-\toprule
-Policy (config) & Priority rule \\
-\midrule
-\multicolumn{2}{@{}l}{\emph{Baselines}} \\
-vLLM FCFS (C0a) & Request arrival order (stock vLLM). \\
-Continuum-like (C1) & Task arrival order, KV pinned during tool calls with a time-to-live~\cite{li2025continuum}. \\
-Task FCFS (C1s) & Task arrival order, no pinning. \\
-Autellix-like (C2s) & Least service attained by the task so far~\cite{luo2025autellix}. \\
-LAMPS-like (C2ps) & Smallest memory-time area of the request~\cite{shahout2024lamps}. \\
-\midrule
-\multicolumn{2}{@{}l}{\emph{Ours}} \\
-$Z'$ (C0b) & $Z'_J/w_J$, stock admission. \\
-$Z'$, prefix adm.\ (C3) & $Z'_J/w_J$ with Theorem~\ref{thm:kv}'s admission and kicks. \\
-\ \ + offload (C3x, C0bx) & C3 / C0b with vLLM's CPU KV offloading. \\
-Aging (A1--A8) & $r_J + \gamma Z'_J/w_J$, $\gamma \in \{1,2,4,8\}$. \\
-Predictor (Pz) & Expected remaining $Z'$, updated every call. \\
-Gittins (Pg) & Gittins index of the remaining $Z'$. \\
-Pred.\ + aging (Pa4--16) & $r_J + \kappa\cdot$Pz, $\kappa \in \{4, 8, 16\}$. \\
-\midrule
-\multicolumn{2}{@{}l}{\emph{Ablations and references}} \\
-GPU work only (C8) & $Z'$ without the kick and memory terms. \\
-No kick term (C9) & $Z'$ without the kick charge. \\
-Cap index (C0b) & On self-terminating agents: $Z'$ as if every task ran its maximum length. \\
-Oracle (Po) & Predictor told each task's true length. \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-\textbf{Why these.} Continuum, Autellix and LAMPS are the closest agent- or memory-aware schedulers. The midterm ran
-Autellix-like with our kicks, which handicapped it; here every baseline uses stock admission. Task FCFS separates
-Continuum's order from its pinning. GPU work only and no-kick test whether the memory and kick terms of $Z'$ matter.
-The cap index is what $Z'$ can do without a predictor, and the oracle bounds what any predictor can do.
-
-% =====================================================================================================
-\section{Experiments}
-\label{sec:experiments}
-
-All experiments use the setup of Section~\ref{sec:impl}; Table~\ref{tab:exps} summarizes them.
+\textbf{Experiments.} Table~\ref{tab:exps} lists the six experiments. E1 reruns the midterm workload with every
+baseline and ablation. E2 varies the KV cache from 12.8k tokens (the smallest vLLM accepts with our maximum
+sequence length of 12{,}288 tokens) to the full 167k; the 24k, 30k and full runs are from the midterm. E3 uses
+self-terminating agents with replayed lengths at 2 tasks per second (at 1 per second their tasks are too short to
+queue). E4 spreads the same tasks out to 1.0 and 1.5 tasks per second. E5 adds aging to the predictor. E6 adds
+report agents to the midterm mix, to create a workload where memory, not GPU time, is the bottleneck: a report task
+needs little GPU work, since batched decoding is cheap, but holds 2.5--4.5k tokens of KV for about 25\,s while it
+writes. A ranking by GPU work alone puts such a task ahead of a six-turn ReAct task; $Z'$ puts it behind. E6 runs at
+0.45 tasks per second, because a pilot at 0.6 overloaded every policy.
 
 \begin{table*}[t]
-\caption{Experiments. Tasks are per configuration. ``Host'' distinguishes the RunPod machines we used; results are
-compared only within one host unless labelled.}
+\caption{Experiments. All use Qwen3-8B on A40 GPUs. Tasks are per policy, pooled over seeds.}
 \label{tab:exps}
 \centering
-\footnotesize
+\small
 \resizebox{\textwidth}{!}{%
-\begin{tabular}{@{}lllllll@{}}
+\begin{tabular}{lllcccc}
 \toprule
-Experiment & Agents & Rate (tasks/s) & KV cache & Seeds & Tasks & Configurations \\
+Experiment & Agents & Policies & Rate (tasks/s) & KV cache & Seeds & Tasks \\
 \midrule
-E1 Base workload & fixed-structure fan-out 2/4/8, ReAct 2/4/6 & 1.0 & 16k & 7 & 653 & all baselines, $Z'$, C8, C9, A1--A8 \\
-E2 Memory sizes & same as E1 & 1.0 & 12.8k / 16k / 24k / 30k / 167k & 5 / 7 / 3 / 3 / 3 & 270--653 & C0a, C0b (+ C8, C9 at 12.8k) \\
-E3 Unknown lengths & self-terminating, replayed lengths & 2.0 & 16k & 7 & 1302 & C0a, C1, C2s, C0b, A8, Pz, Pg, Po \\
-E4 Arrival rates & same as E3 & 1.0 / 1.5 / 2.0 & 16k & 4 / 4 / 7 & 366--1302 & C0a, C2s, Pz, Po \\
-E5 Aging on the predictor & same as E3 & 2.0 & 16k & 7 & 1302 & Pz, Pa4, Pa8, Pa16 \\
-E6 Long outputs & E1 mix plus report agents & 0.45 & 16k & 5 & 201 & C0a, C2s, C8, C9, C0b, A8, C3, C3x, C0bx \\
+E1 Base workload & fan-out (2/4/8 searches), ReAct (2/4/6 turns) & all baselines, ours, ablations, aging & 1.0 & 16k & 7 & 653 \\
+E2 Memory sizes & as E1 & vLLM, ours & 1.0 & 12.8k--167k & 3--7 & 270--653 \\
+E3 Unknown length & self-terminating, replayed lengths & vLLM, Continuum-, Autellix-like, ours & 2.0 & 16k & 7 & 1302 \\
+E4 Arrival rate & as E3 & vLLM, Autellix-like, predictor, oracle & 1.0, 1.5 & 16k & 4 & 366, 558 \\
+E5 Aging on predictor & as E3 & predictor with and without aging & 2.0 & 16k & 7 & 1302 \\
+E6 Long outputs & as E1, plus report agents & vLLM, Autellix-like, ours, ablations & 0.45 & 16k & 5 & 201 \\
 \bottomrule
 \end{tabular}}
 \end{table*}
 
-\textbf{E1, base workload.} The midterm workload, rerun with every baseline on stock admission and with the
-ablations and aging. Question: where does the gain come from, and does aging fix the long tasks?
+\begin{table*}[t]
+\caption{Completion time in seconds (mean / median / 90th percentile) for the main policies in the three main
+experiments. ``--'' means the policy was not run in that experiment. In E3, ``Ours'' without a predictor ranks every
+task as if it made the maximum number of searches.}
+\label{tab:main}
+\centering
+\small
+\begin{tabular}{lccc}
+\toprule
+Policy & E1: base workload & E3: unknown length & E6: long outputs \\
+\midrule
+vLLM (FCFS) & 50.8 / 43.1 / 102.3 & 68.7 / 64.3 / 128.9 & 87.1 / 80.0 / 153.6 \\
+Continuum-like & 53.9 / 50.0 / 96.2 & 69.7 / 67.4 / 121.0 & -- \\
+Autellix-like & 53.7 / 28.3 / 123.9 & 59.5 / 35.2 / 133.2 & 86.6 / 76.3 / 169.4 \\
+LAMPS-like & 58.9 / 41.3 / 128.5 & -- & -- \\
+Ours ($Z'$) & 40.2 / 26.1 / 104.4 & 62.7 / 34.3 / 130.4 & 65.4 / 59.0 / 132.4 \\
+Ours + aging ($\gamma = 8$) & \textbf{39.2} / 26.8 / 96.9 & 60.8 / 36.0 / 126.6 & 71.9 / 57.7 / 150.1 \\
+Ours: predictor & -- & 51.4 / 31.1 / 121.5 & -- \\
+Ours: Gittins index & -- & 52.2 / 31.5 / 124.9 & -- \\
+Oracle (told the length) & -- & 48.0 / 29.4 / 118.4 & -- \\
+Ours + full admission + CPU offload & -- & -- & \textbf{48.2} / \textbf{25.6} / \textbf{132.4} \\
+\bottomrule
+\end{tabular}
+\end{table*}
 
-\textbf{E2, memory sizes.} $Z'$ against FCFS as the KV cache grows from 12.8k tokens (the smallest vLLM allows
-with our maximum sequence length) to the full 167k. The 24k, 30k and full runs are from the midterm (an earlier
-host, 3 seeds). Question: when does the order matter?
-
-\textbf{E3, unknown lengths.} Self-terminating agents at 2 tasks/s (at 1 task/s their tasks are too short to
-queue), with lengths replayed from a reference FCFS run so all configurations do identical work. Question: how
-much of $Z'$'s gain survives when the scheduler is not told the length?
-
-\textbf{E4, arrival rates.} E3's tasks spread out to 1.0 and 1.5 tasks/s. Question: how does the gain depend on
-load?
-
-\textbf{E5, aging on the predictor.} Pz with aging at three strengths, against Pz rerun on the same host.
-Question: how much mean does it cost to protect the long tasks?
-
-\textbf{E6, long outputs, preemption and CPU offload.} A report task needs little GPU work (batched decode is cheap)
-but holds 2.5--4.5k tokens of KV for about 25\,s. GPU work only therefore ranks it ahead of a six-turn ReAct task,
-and $Z'$ ranks it behind. 0.45 tasks/s, because a pilot at 0.6 overloaded every policy. Questions: do the memory
-terms matter now, and does preemptive admission pay off once kicks are cheap?
-
-\textbf{Distance from the optimum.} For E1 and E3 we also compute, per run, a lower bound on $\OPT$ from the logs
-and report the ratio (Appendix~\ref{app:lb}).
-
-% =====================================================================================================
 \section{Results}
 \label{sec:results}
 
-\subsection{E1: base workload}
+Table~\ref{tab:main} summarizes the three main experiments, and the figures break each result down.
 
 \begin{figure*}[t]
 \centering
 \includegraphics[width=0.95\textwidth]{figs/sweep_a.pdf}
 \vspace{-2mm}
-\caption{E1, base workload (16k tokens, 1 task/s, 7 seeds), all rules on stock admission. Seconds saved per task vs
-vLLM FCFS with 95\% CIs. (a) All 653 tasks. (b) The 114 six-turn ReAct tasks only: $Z'$ and its ablations make
-them 9--14\,s \emph{slower} than FCFS; aging with $\gamma\le 2$ makes them faster; $\gamma = 4$--8 roughly matches
-FCFS. Blue: $Z'$ and aging; light blue: ablations; gray: baselines.}
+\caption{E1, the midterm workload at 16k tokens of KV memory (7 seeds). Seconds saved per task relative to vLLM,
+with 95\% CIs; right of zero is faster. (a) All tasks. (b) Six-turn ReAct tasks only, the longest class.}
 \label{fig:sweepa}
 \end{figure*}
 
-\begin{table}[t]
-\caption{E1: mean and 90th-percentile completion time, and seconds saved per task vs vLLM FCFS (C0a) and vs $Z'$
-(C0b). 653 tasks per configuration.}
-\label{tab:e1}
-\centering
-\footnotesize
-\begin{tabular}{@{}lccc@{}}
-\toprule
-Config. & Mean / p90 (s) & vs C0a & vs C0b \\
-\midrule
-vLLM FCFS (C0a) & 50.8 / 102.1 & -- & $-10.6$\sig \\
-\textbf{$Z'$ (C0b)} & 40.2 / 104.0 & $+10.6$\sig & -- \\
-$Z'$ w/o kick term (C9) & 40.1 / 105.3 & $+10.7$\sig & $+0.1$ \\
-GPU work only (C8) & 41.3 / 107.1 & $+9.6$\sig & $-1.1$\sig \\
-Continuum-like (C1) & 53.9 / 96.0 & $-3.1$\sig & $-13.8$\sig \\
-Task FCFS (C1s) & 52.3 / 91.4 & $-1.5$ & $-12.2$\sig \\
-Autellix-like (C2s) & 53.7 / 123.0 & $-2.9$ & $-13.5$\sig \\
-LAMPS-like (C2ps) & 58.9 / 128.4 & $-8.0$\sig & $-18.7$\sig \\
-Aging $\gamma=1$ (A1) & 49.6 / 90.2 & $+1.2$ & $-9.4$\sig \\
-Aging $\gamma=2$ (A2) & 45.3 / 89.6 & $+5.5$\sig & $-5.1$\sig \\
-Aging $\gamma=4$ (A4) & 42.7 / 96.9 & $+8.1$\sig & $-2.5$\sig \\
-\textbf{Aging $\gamma=8$ (A8)} & \textbf{39.2 / 96.4} & $+11.6$\sig & $\mathbf{+1.0}$\sig \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-\begin{itemize}
-\item \textbf{$Z'$ beats every baseline on the mean.} It saves 10.6\,s per task over vLLM (median 43.1 to
-26.1\,s), and 13.8, 12.2, 13.5 and 18.7\,s over Continuum-like, task FCFS, Autellix-like and LAMPS-like. None of
-these baselines is faster than vLLM itself on this workload.
-\item \textbf{The gain is size-aware task ordering.} Ordering by task arrival alone (task FCFS) gives nothing. The
-memory terms are worth about 1\,s (GPU work only vs $Z'$) and the kick term nothing (it cannot matter under stock
-admission, which never kicks). With outputs of 48--128 tokens, memory held tracks context size, which GPU work
-already captures.
-\item \textbf{The longest tasks pay.} Six-turn ReAct tasks (17\% of tasks) finish 9.6\,s [4.1, 15.1]\sig later
-than under vLLM, and $Z'$'s p90 (104.0\,s) is no better than vLLM's (102.1\,s) and worse than Continuum-like's
-(96.0\,s).
-\item \textbf{Aging is a dial.} $\gamma = 1$--2 makes six-turn ReAct tasks 12--13\,s faster than vLLM but gives up
-5--9\,s of mean. $\gamma = 8$ is the best overall: it beats plain $Z'$ on the mean ($+1.0$\,s\sig) and the p90 (96.4
-vs 104.0\,s), and brings six-turn ReAct tasks back to vLLM's level ($-0.9$\,s, CI includes 0).
-\item \textbf{Preemptive admission without offload hurts.} In the midterm runs of this workload,
-Theorem~\ref{thm:kv}'s admission with kicks (C3) was 7.3\,s [5.6, 9.5]\sig slower than $Z'$ on stock admission,
-because each kick recomputes the whole context. E6 revisits this with CPU offload.
-\end{itemize}
-
-\subsection{E2: memory sizes}
+\textbf{Where the gain comes from (E1).} On the midterm workload, ours saves 10.6\,s per task over vLLM (95\% CI
+7.8--13.7) and cuts the median from 43.1\,s to 26.1\,s, as at the midterm (Figure~\ref{fig:sweepa}a). With all
+baselines on the same stock admission, none of them beats vLLM: Continuum-like is 3.1\,s slower, Autellix-like
+2.9\,s, LAMPS-like 8.0\,s, and ours is 12--19\,s faster than each. The ablations show where the gain comes from.
+Serving tasks in arrival order (task FCFS) gives nothing, so the gain is not from scheduling whole tasks as such
+but from ranking them by size. Removing the preemption term changes nothing, which is expected, since stock
+admission never preempts; ranking by GPU work alone loses only 1.1\,s, because with outputs of 48--128 tokens the
+memory a task holds tracks its context size, which GPU work already reflects. The cost of ranking by size falls on
+the largest tasks (Figure~\ref{fig:sweepa}b): six-turn ReAct tasks, 17\% of the total, finish 9.6\,s later than
+under vLLM (CI 4.1--15.1), and our 90th percentile (104\,s) is no better than vLLM's (102\,s) and worse than
+Continuum-like's (96\,s), which serves these tasks early. Aging addresses this. With $\gamma = 1$ or 2, six-turn
+ReAct tasks finish 12--13\,s earlier than under vLLM, but the average gain drops to 1--5\,s. With $\gamma = 8$, the
+average is slightly better than without aging (39.2 vs 40.2\,s, CI of the difference 0.1--2.0\,s), the 90th
+percentile improves to 97\,s, and six-turn ReAct tasks are back at vLLM's level, though not ahead of it.
 
 \begin{figure*}[t]
 \centering
 \includegraphics[width=0.95\textwidth]{figs/memory_sizes.pdf}
 \vspace{-2mm}
-\caption{E2: $Z'$ vs vLLM FCFS as the KV cache grows. (a) Mean seconds saved per task with 95\% CIs. (b) 90th
-percentile of both. 12.8k: 5 seeds; 16k: 7 seeds (E1); $^{*}$24k, 30k and full: 3 seeds each, midterm runs on an
-earlier host.}
+\caption{E2: ours against vLLM as the KV cache grows. (a) Seconds saved per task, with 95\% CIs. (b) 90th
+percentile. 12.8k: 5 seeds; 16k: 7 seeds; 24k, 30k and full memory: 3 seeds each, from the midterm runs.}
 \label{fig:memory}
 \end{figure*}
 
-The tighter the memory, the larger the gain (Figure~\ref{fig:memory}): $Z'$ saves 13.1\,s\sig per task at 12.8k,
-10.6\,s\sig at 16k, 4.4\,s\sig at 24k, 1.8\,s at 30k (CI includes 0), and nothing at full memory, where the order
-barely matters. The p90 does not improve at any size; at 12.8k it is worse than vLLM's (130.6 vs 118.9\,s). At
-12.8k, GPU work only and no-kick are again within 0.7\,s of $Z'$. vLLM preempted only 7--15 times per configuration
-over 5 runs: the smallest cap vLLM accepts must hold one full-length sequence, so memory never binds hard with short
-outputs. This motivated E6.
-
-\subsection{E3: agents of unknown length}
+\textbf{When the order matters (E2).} The tighter the memory, the larger the gain (Figure~\ref{fig:memory}): ours
+saves 13.1\,s per task at 12.8k tokens, 10.6\,s at 16k, 4.4\,s at 24k, 1.8\,s at 30k (not significant), and nothing
+at full memory, where few tasks wait. The 90th percentile does not improve at any size, and at 12.8k it is worse
+than vLLM's (131 vs 119\,s). Even at 12.8k the memory and preemption terms add nothing: vLLM preempted a running
+request only 7--15 times per policy over five runs. The smallest KV cache vLLM accepts must hold one sequence of the
+maximum length, so with short outputs memory never becomes a hard constraint. This is why we built the long-output
+workload of E6.
 
 \begin{figure*}[t]
 \centering
 \includegraphics[width=0.95\textwidth]{figs/pred.pdf}
 \vspace{-2mm}
-\caption{E3, self-terminating agents with replayed lengths (2 tasks/s, 16k tokens, 7 seeds). Seconds saved per
-task vs vLLM FCFS with 95\% CIs. (a) All 1302 tasks. (b) By the number of searches the task made. The predictor's
-gain comes from fan-out tasks and one-search ReAct tasks; on 3--8-search ReAct tasks it is 5\,s slower than FCFS
-(CI includes 0). Autellix-like beats the predictor on one- and two-search ReAct tasks (matching the oracle on one
-search and beating it on two) but loses on large fan-outs.}
+\caption{E3, self-terminating agents with replayed lengths (2 tasks/s, 7 seeds). Seconds saved per task relative to
+vLLM, with 95\% CIs. (a) All tasks. (b) By the number of searches the task made.}
 \label{fig:pred}
 \end{figure*}
 
-\begin{table}[t]
-\caption{E3: 1302 tasks per configuration.}
-\label{tab:pred}
-\centering
-\footnotesize
-\begin{tabular}{@{}lccc@{}}
-\toprule
-Configuration & Mean (s) & p90 (s) & vs C0a \\
-\midrule
-vLLM FCFS (C0a) & 68.7 & 128.9 & -- \\
-Continuum-like (C1) & 69.7 & 120.9 & $-1.1$ \\
-Cap index (C0b) & 62.7 & 130.3 & $+6.0$\sig \\
-Cap index + aging (A8) & 60.8 & 126.5 & $+7.8$\sig \\
-Autellix-like (C2s) & 59.5 & 133.2 & $+9.2$\sig \\
-Gittins (Pg) & 52.2 & 124.4 & $+16.4$\sig \\
-\textbf{Predictor (Pz)} & \textbf{51.4} & 121.3 & $\mathbf{+17.2}$\sig \\
-Oracle length (Po) & 48.0 & 117.8 & $+20.6$\sig \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-\begin{itemize}
-\item \textbf{Without the length, $Z'$ loses most of its gain.} The cap index treats every ReAct task as an
-8-search task and saves only 6.0\,s.
-\item \textbf{The learned predictor recovers it.} Pz saves 17.2\,s per task, 83\% of the oracle's 20.6\,s, and beats
-Autellix-like, the strongest length-agnostic baseline, by 8.1\,s [4.9, 11.2]\sig, ahead on all 7 seeds.
-\item \textbf{Gittins ties the predictor} ($+0.8$\,s, CI includes 0): the policy with the guarantee matches the
-heuristic, but does not beat it.
-\item \textbf{The gain is not uniform} (Figure~\ref{fig:pred}b). Pz saves 23--28\,s on fan-out tasks and one-search
-ReAct tasks, 4.5\,s on two-search ReAct tasks (CI includes 0), and loses 5.0\,s on 3--8-search ReAct tasks (CI
-includes 0). Autellix-like, which favours tasks with little service so far, saves 37 and 25\,s on one- and
-two-search ReAct tasks, but loses 6.6\,s\sig on large fan-outs. A predictor that cannot tell a short ReAct task
-from a long one at release pays for it on exactly these tasks.
-\end{itemize}
-
-\subsection{E4: arrival rates}
+\textbf{When the length is unknown (E3).} Without knowing how many searches a task will make, $Z'$ loses most of its
+gain: ranking every task as if it made the maximum number of searches saves only 6.0\,s
+(Figure~\ref{fig:pred}a). The learned predictor saves 17.2\,s per task (CI 14.8--19.7), 83\% of the oracle's
+20.6\,s, and beats the strongest length-agnostic baseline, Autellix-like, by 8.1\,s (CI 4.9--11.2), on each of the
+7 seeds. The Gittins index performs the same as the predictor (0.8\,s apart, not significant): the policy with the
+guarantee matches the simpler heuristic but does not beat it. The gain is not uniform across tasks
+(Figure~\ref{fig:pred}b). The predictor saves 23--28\,s on fan-out tasks, whose length it learns after the plan,
+and on ReAct tasks that stop after one search. It gains little on ReAct tasks with two searches, and on ReAct tasks
+with 3--8 searches it is 5\,s slower than vLLM (not significant). Autellix-like, which favours tasks that have
+received little service, does better than our predictor on short ReAct tasks (37 and 25\,s saved on one- and
+two-search tasks, as much as or more than the oracle) but loses 6.6\,s on fan-outs with 4--8 searches. A predictor
+that cannot distinguish a short ReAct task from a long one when it arrives pays for it on exactly these tasks.
 
 \begin{figure*}[t]
 \centering
 \includegraphics[width=0.95\textwidth]{figs/rates.pdf}
 \vspace{-2mm}
-\caption{E4: E3's tasks spread over time. (a) Mean completion time with 95\% CIs (for each rule's own mean; the
-paired comparisons in the text are tighter). (b) 90th percentile. Rates 1.0 and 1.5: 4 seeds on host B; rate 2.0:
-7 seeds on host A, so compare rules within a rate.}
+\caption{E4: the tasks of E3 spread over time. (a) Mean completion time with 95\% CIs. (b) 90th percentile.
+Rates 1.0 and 1.5 ran on a different machine from rate 2.0, so compare policies within a rate.}
 \label{fig:rates}
 \end{figure*}
 
-\begin{figure*}[t]
-\centering
-\includegraphics[width=0.95\textwidth]{figs/longout.pdf}
-\vspace{-2mm}
-\caption{E6, long-output workload (0.45 tasks/s, 16k tokens, 5 seeds, 201 tasks per configuration, one host).
-(a) Seconds saved per task vs vLLM FCFS with 95\% CIs. (b) The same for the 65 report tasks and the 136 other
-tasks: every rule except GPU work only makes report tasks \emph{slower} than FCFS. (c) Full distribution. C3x
-finishes 56\% of tasks within 30\,s (vLLM: 10\%), but the curves meet at the top: the slowest tasks take about as
-long under every rule.}
-\label{fig:longout}
-\end{figure*}
-
-Scheduling matters in proportion to queueing (Figure~\ref{fig:rates}). Pz saves 2.5\,s\sig, 10.0\,s\sig and
-17.2\,s\sig per task over vLLM at 1.0, 1.5 and 2.0 tasks/s. Its lead over Autellix-like grows from a tie
-($-0.6$\,s) to $+3.6$\,s (CI includes 0) to $+8.1$\,s\sig. At 1.5 tasks/s Autellix-like has the worst p90 of all
-rules (91.5\,s vs 77.1\,s for vLLM), while Pz has the best non-oracle p90 (69.2\,s). At 1.0 task/s all rules are
-within 4\,s of each other.
-
-\subsection{E5: aging on the predictor}
+\textbf{How the gain depends on load (E4).} Scheduling matters in proportion to queueing
+(Figure~\ref{fig:rates}). The predictor saves 2.5, 10.0 and 17.2\,s per task over vLLM at 1.0, 1.5 and 2.0 tasks
+per second, and its lead over Autellix-like grows from nothing ($-0.6$\,s) to 3.6\,s (not significant) to 8.1\,s.
+At 1.5 tasks per second, Autellix-like has the worst 90th percentile of all policies (92\,s, vLLM 77\,s), while the
+predictor has the best apart from the oracle (70\,s). At 1.0 task per second all policies are within 4\,s of each
+other.
 
 \begin{figure}[t]
 \centering
 \includegraphics[width=0.95\columnwidth]{figs/aging_pred.pdf}
 \vspace{-3mm}
-\caption{E5: seconds saved vs Pz on the same host (7 seeds, 1302 tasks), with 95\% CIs. The p90 column is a single
-point estimate. Every $\kappa$ costs mean and helps 3--8-search ReAct tasks; the p90 effect is not monotone.}
+\caption{E5: aging on the predictor, $r_J + \kappa\cdot(\text{predicted remaining } Z')$. Seconds saved relative to
+the predictor without aging, on the same machine (7 seeds), with 95\% CIs; the 90th percentile is a single
+estimate without a CI.}
 \label{fig:agingpred}
 \end{figure}
 
-Aging trades mean for the long tasks (Figure~\ref{fig:agingpred}). $\kappa = 16$ costs 1.9\,s\sig of mean (11\% of
-Pz's gain over vLLM), makes 3--8-search ReAct tasks 9.6\,s\sig faster, and cuts p90 by 11\,s. $\kappa = 4$ helps
-those tasks by 32\,s\sig but costs 9.1\,s\sig of mean. The p90 is not monotone in $\kappa$ ($\kappa = 8$: only
-1.8\,s), so single-run p90 differences are noisy. Pz itself reproduces across hosts (49.6\,s here, 51.4\,s in E3).
+\textbf{Aging on the predictor (E5).} Aging trades average latency for the long tasks
+(Figure~\ref{fig:agingpred}). With $\kappa = 16$, the average rises by 1.9\,s (11\% of the predictor's gain over
+vLLM), ReAct tasks with 3--8 searches finish 9.6\,s earlier, and the 90th percentile drops by 11\,s. With
+$\kappa = 4$, these tasks finish 32\,s earlier but the average rises by 9.1\,s. The 90th percentile does not change
+monotonically with $\kappa$, so differences in it between single runs are noisy. The predictor itself reproduced
+across the two machines we used (49.6 and 51.4\,s).
 
-\subsection{E6: long outputs, preemption and CPU offload}
-
-
-
-\begin{table}[t]
-\caption{E6: completion time (s), 201 tasks per configuration.}
-\label{tab:e6}
+\begin{figure*}[t]
 \centering
-\footnotesize
-\begin{tabular}{@{}lccc@{}}
-\toprule
-Configuration & Mean & Median & p90 \\
-\midrule
-vLLM FCFS (C0a) & 87.1 & 80.0 & 153.6 \\
-Autellix-like (C2s) & 86.6 & 76.3 & 169.4 \\
-GPU work only (C8) & 82.7 & 67.7 & 175.4 \\
-Aging $\gamma=8$ (A8) & 71.9 & 57.7 & 150.1 \\
-No kick term (C9) & 69.0 & 61.2 & 143.0 \\
-$Z'$, stock admission (C0b) & 65.4 & 59.0 & 132.4 \\
-\ \ + CPU offload (C0bx) & 60.8 & 51.9 & 142.4 \\
-$Z'$, prefix admission (C3) & 58.8 & 27.0 & 155.0 \\
-\ \ \textbf{+ CPU offload (C3x)} & \textbf{48.2} & \textbf{25.6} & 132.4 \\
-\bottomrule
-\end{tabular}
-\end{table}
+\includegraphics[width=0.95\textwidth]{figs/longout.pdf}
+\vspace{-2mm}
+\caption{E6, long-output workload (0.45 tasks/s, 5 seeds). (a) Seconds saved per task relative to vLLM, with 95\%
+CIs. (b) The same, separately for the 65 report tasks and the 136 other tasks. (c) Distribution of completion times
+of all tasks.}
+\label{fig:longout}
+\end{figure*}
 
-\begin{itemize}
-\item \textbf{The memory terms matter once outputs are long.} $Z'$ beats GPU work only by 17.3\,s [8.8, 27.2]\sig.
-GPU work only starts report tasks early; they then hold memory through their whole decode and block everyone else.
-The kick term still adds nothing under stock admission ($+3.6$\,s vs no-kick, CI includes 0), and Autellix-like is
-no better than vLLM here.
-\item \textbf{CPU offload makes preemptive admission pay off.} Without offload, prefix admission's kicks recompute
-whole contexts (as in E1). With offload, C3x beats C3 by 10.6\,s [7.8, 13.6]\sig, $Z'$ on stock admission by
-17.2\,s\sig and $Z'$ with offload on stock admission by 12.6\,s\sig. \textbf{C3x is the best configuration: 48.2\,s
-vs 87.1\,s for vLLM ($-45\%$; CI of the saving 24--58\,s).} Offload alone on stock admission helps less ($+4.6$\,s,
-CI includes 0).
-\item \textbf{The tail improves less than the mean.} C3x's median falls from 80.0 to 25.6\,s but its p90 only from
-153.6 to 132.4\,s, the same as $Z'$ on stock admission; C3 without offload has a slightly worse p90 than vLLM.
-\item \textbf{Report tasks pay.} They are 12.4\,s [0.8, 24.2]\sig slower than under vLLM with C3x, 10.9\,s\sig with
-$Z'$, and 36.7\,s\sig with C3; all other tasks are 37--63\,s faster.
-\end{itemize}
-Kicks rose with offload (258 for C3, 384 for C3x, over 5 runs). We did not log CPU cache hits, so ``a kicked
-request reloads its KV'' is inferred from the speedup rather than measured.
+\textbf{Long outputs, full admission and CPU offload (E6).} When some agents write long reports, the memory terms
+of $Z'$ matter: ours beats ranking by GPU work alone by 17.3\,s per task (CI 8.8--27.2;
+Figure~\ref{fig:longout}a). Ranking by GPU work starts report tasks early; they then hold their memory through
+the whole report and block everyone else. Autellix-like does no better than vLLM on this workload. The preemption
+term still adds nothing under stock admission, which never preempts. The full admission rule of
+Theorem~\ref{thm:kv}, which does preempt, now pays off. Without offloading it is 6.6\,s faster than ours on stock
+admission (not significant). With CPU offloading it is 10.6\,s faster than without (CI 7.8--13.6) and 17.2\,s
+faster than ours on stock admission, and it is the best policy we ran: 48.2\,s on average against 87.1\,s for vLLM
+($-45\%$), with the median falling from 80\,s to 26\,s. Offloading alone, on stock admission, helps less (4.6\,s,
+not significant). The tail improves less than the mean. The full policy's 90th percentile is 132\,s against vLLM's
+154\,s, the same as ours on stock admission, and the slowest tasks take about as long under every policy
+(Figure~\ref{fig:longout}c). The report tasks pay: they finish 12.4\,s later than under vLLM with the full policy
+(CI 0.8--24.2), and 36.7\,s later with full admission but no offloading, while all other tasks finish 37--63\,s
+earlier (Figure~\ref{fig:longout}b). We did not log CPU cache hits, so that preempted requests reload their KV
+rather than recompute it is inferred from the speedup, not measured.
 
-\subsection{Distance from the optimum}
+\textbf{How far from optimal.} For E1 and E3 we computed, from the run logs, a lower bound on $\OPT$ for every
+run: the maximum of each task's critical path and of load bounds on GPU time and memory (Appendix~\ref{app:lb}).
+On the objective of Theorem~\ref{thm:kv}, $\sum_J C_J$, ours is within 1.50 of this bound on the midterm workload
+(vLLM: 1.68) and the predictor within 1.80 on E3 (vLLM: 2.12, oracle: 1.74). The proven constants for these
+workloads are 51 and 147\footnote{Larger than the 9.5 of Section~\ref{sec:design} because here the constant is
+evaluated with the maximum output lengths the client reserves, for which the preemption charge dominates small
+calls.}, so the guarantee is very pessimistic in practice. Measured as total latency over the bound, the ratios are
+larger (3.4 for ours on E1, 6.3 for the predictor on E3), mostly because the bound is loose: even the fastest
+completion each task achieved under any policy is 2.6 times its bound, since the logs lack per-call token counts
+and the realized tool delays.
 
-\begin{table}[t]
-\caption{Each run's latency relative to a lower bound on $\OPT$ computed from its logs (Appendix~\ref{app:lb}).
-\emph{Flow}: total latency over the bound. \emph{Objective}: Theorem~\ref{thm:kv}'s $\sum_J C_J$ (release dates
-on both sides).}
-\label{tab:opt}
-\centering
-\footnotesize
-\begin{tabular}{@{}lcccc@{}}
-\toprule
-Workload, ratio & vLLM & $Z'$ / Pz & Oracle & Proven \\
-\midrule
-E1, flow & 4.27 & \textbf{3.38} & -- & \\
-E1, objective & 1.68 & \textbf{1.50} & -- & 51.4 \\
-E3, flow & 8.37 & \textbf{6.27} & 5.85 & \\
-E3, objective & 2.12 & \textbf{1.80} & 1.74 & 147 \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-Every measured ratio is 10--80$\times$ below the proven constant (Table~\ref{tab:opt}; the constant here is the
-general form of Theorem~\ref{thm:kv} evaluated with the reserved maximum output lengths the client uses, where the
-kick charge dominates small nodes). Much of the remaining gap is looseness of the bound rather than of the
-schedule: even the best latency each task gets under any configuration is 2.6$\times$ its bound, because the logs
-lack per-call token counts and realized tool delays.
-
-% =====================================================================================================
 \section{Strengths and weaknesses}
 \label{sec:sw}
 
-\textbf{Strengths.}
-\begin{itemize}
-\item \emph{A guarantee and a measured gain from the same policy.} The policy we prove things about is the one we
-run in vLLM, and it beats vLLM and all three baseline orderings on mean completion time in every experiment.
-\item \emph{Each term is tested.} The ablations show when each part of $Z'$ matters: size-aware ordering always;
-the memory terms only when outputs are long (17.3\,s in E6, about 1\,s otherwise); the kick term never under stock
-admission.
-\item \emph{It survives unknown lengths.} A simple learned predictor recovers 83\% of the oracle's gain, and the
-Gittins version, which has a 2-approximation in the machine model, performs the same.
-\item \emph{The full co-design works.} With CPU offload, the preemptive admission rule of the theorem becomes the
-best configuration (45\% below vLLM), reversing the midterm's negative result.
-\item \emph{Fairness has a dial with theory behind it.} Aging prevents starvation, has a bound that recovers the
-main theorem as $\gamma$ grows, and lets us trade a little mean for much better long-task latency.
-\item \emph{Near-optimal in practice.} Measured runs are 1.5--1.8$\times$ a lower bound on $\OPT$ on the theorem's
-objective, against proven constants of 51--147.
-\end{itemize}
+\textbf{Strengths.} The policy we analyze is the one we run, and under memory pressure it improves average
+completion time over vLLM and every baseline ordering it was compared with, by up to 39\,s per task. The ablations
+explain the gain: ranking by size is what matters on short outputs, and the memory terms of $Z'$ add 17\,s once
+outputs are long, which is the situation the index was designed for. The approach survives the loss of its
+strongest assumption: a simple learned predictor recovers 83\% of an oracle's gain, and the Gittins variant, which
+has a guarantee in the model without memory, performs the same. With CPU offloading, the full policy of
+Theorem~\ref{thm:kv}, including preemption, becomes the fastest configuration, which reverses the main negative
+result of the midterm. Aging gives a tunable and analyzed trade-off between average latency and the latency of long
+tasks. Finally, on the theorem's objective the measured runs are within a factor of 1.5--1.8 of a lower bound on
+the optimum.
 
-\textbf{Weaknesses.}
-\begin{itemize}
-\item \emph{The long tasks pay.} Size-based ordering, like shortest-job-first, lowers the mean by making large
-tasks wait: six-turn ReAct tasks under $Z'$, report tasks under every $Z'$ variant, and long ReAct tasks under the
-predictor finish later than under vLLM. Aging mitigates this but does not make them faster than FCFS at our
-chosen settings.
-\item \emph{The tail improves much less than the mean.} On the base workload $Z'$'s p90 is no better than vLLM's and
-worse than Continuum-like's; with aging ($\gamma = 8$) it about matches Continuum-like. Only in E4 and E6 is the
-p90 clearly better.
-\item \emph{Autellix-like wins on short ReAct tasks.} Least-attained-service identifies short tasks that our
-predictor cannot tell apart at release.
-\item \emph{The theory does not cover everything we run.} Theorem~\ref{thm:kv} needs $3\times$ speed, extra memory
-and known token counts; our stock-admission results use vLLM's admission, which the theorem does not cover; the
-Gittins result is for the machine model without KV memory; the predictor and aging on the predictor have no
-guarantee.
-\item \emph{Limited setting.} One model (Qwen3-8B), one GPU type (A40), workloads we built, and baselines that
-re-implement only each system's ordering rule. E6 is one load level on one host, and CPU offload's mechanism is
-inferred, not measured.
-\end{itemize}
+\textbf{Weaknesses.} Like shortest-job-first, ranking by size lowers the average by making large tasks wait: six-turn
+ReAct tasks under $Z'$, report tasks under every variant of ours, and long ReAct tasks under the predictor finish
+later than under vLLM, and aging at the settings we tried brings them back to vLLM's level but not ahead of it. The
+90th percentile improves much less than the mean; on the midterm workload it is no better than vLLM's and worse
+than Continuum-like's. Autellix-like handles short ReAct tasks better than our predictor, because it identifies
+them by how little service they have received rather than by a prediction made at arrival. The gain disappears
+when memory is plentiful (E2) or load is light (E4). The theory does not cover everything we run:
+Theorem~\ref{thm:kv} assumes $3\times$ speed, extra memory and known token counts; most of our results use vLLM's
+admission rather than the theorem's; the Gittins result ignores KV memory; and the predictor has no guarantee.
+Finally, the evaluation uses one model on one GPU type, workloads we built, and baselines that reproduce only each
+system's ordering; the long-output result comes from one load level on one machine.
 
 \bibliography{refs}
 \bibliographystyle{icml2025}
 
-% =====================================================================================================
 \appendix
 \onecolumn
 
@@ -802,131 +664,109 @@ completed prefill.
 \section{Aging}
 \label{app:aging}
 
-Full statements, proofs and exact checks: \texttt{docs/aging\_theory.md}, \texttt{src/codesign/aging\_theory.py},
-\texttt{tests/test\_aging\_theory.py}. Policy $P$ of Theorem~\ref{thm:kv} with the task order replaced by
-$\pi_J = r_J + \gamma\rho_J$, $\rho_J = Z'_J/w_J$, smaller first; everything else unchanged.
+Policy $P$ of Theorem~\ref{thm:kv} with the task order replaced by the aging priority $\pi_J = r_J + \gamma\rho_J$,
+where $\rho_J = Z'_J/w_J$ (smaller first); everything else is unchanged. The full proofs are in
+\texttt{docs/aging\_theory.md}, and every statement is checked exactly, in rational arithmetic, on random instances
+(\texttt{tests/test\_aging\_theory.py}).
 
-\begin{lemma}[AG1, pathwise bound for any fixed order]
-For every task order fixed at release and every realization, $C_J \le r_J + CP'_J + Z'_J + \sum_{K \in E_J \cup
-O_J} Z'_K$, where $E_J$ are the higher-ranked tasks alive at $r_J$ and $O_J$ those released during $[r_J, C_J)$.
-\end{lemma}
-The proof of Lemma~\ref{lem:pathD} never uses Smith's rule, so it holds for any order fixed at release. AG1
-restricts the sum to tasks alive while $J$ is; this needs one new step, charging recomputation pending at $r_J$ to
-the victim's own kick charge.
+\textbf{The pathwise bound holds for any fixed order.} The proof of Lemma~\ref{lem:pathD} never uses the fact that
+the order is Smith's rule; it only needs the order to be fixed when tasks arrive. We sharpen it so that only tasks
+that are present while $J$ is in the system count: on every realization,
+$C_J \le r_J + CP'_J + Z'_J + \sum_{K} Z'_K$, where $K$ ranges over the tasks ranked above $J$ that are either
+unfinished at $r_J$ or arrive before $C_J$. The one new step charges recomputation that is pending at $r_J$ to the
+preempted task's own preemption charge instead of to the task that preempted it.
 
-\begin{theorem}[AG2, no starvation]
-$C_J \le T_J$, with $T_J$ explicit and computed in release order. Under aging, every task that overtakes $J$
-arrives in $[r_J, r_J + \gamma\rho_J]$.
+\begin{theorem}[no starvation]
+Under aging, a task $K$ ranked above $J$ that arrives after $J$ arrives at most $\gamma\rho_J$ seconds after it.
+Hence $C_J$ is at most an explicit quantity $T_J$, computed in order of arrival, that depends only on the tasks
+present at $r_J$ and those arriving in $[r_J, r_J + \gamma\rho_J]$.
 \end{theorem}
-\emph{Proof idea.} $K$ ranks above $J$ iff $r_K + \gamma\rho_K \le r_J + \gamma\rho_J$, i.e.
-$r_K - r_J \le \gamma(\rho_J - \rho_K) \le \gamma\rho_J$, which bounds the set $O_J$ in AG1.
+\begin{proof}[Proof idea]
+$K$ is ranked above $J$ if and only if $r_K + \gamma\rho_K \le r_J + \gamma\rho_J$, that is,
+$r_K - r_J \le \gamma(\rho_J - \rho_K) \le \gamma\rho_J$. Insert this into the pathwise bound.
+\end{proof}
 
-\begin{lemma}[AG3]
-$\sum_J w_J(Z'_J + \sum_{K\in E_J\cup O_J} Z'_K) \le \mathrm{Smith}(Z') + \mathrm{Ext}$, where Ext sums
-$w_Jw_K(\rho_K - \rho_J)$ over the inverted pairs (pairs ordered against Smith's rule).
-\end{lemma}
-
-\begin{theorem}[AG4]
-$\mathbb{E}[\mathrm{ALG}] \le (1+\beta_{cp})LB_{cp} + \lambda S + \min\{(\mathbb{E}\Gamma - 1)\lambda S,\
-(\mathbb{E}N/\gamma)\sum_J w_J(r_J - r_{\min})\} \le [1 + \beta_{cp} + 2\lambda + \min\{2(\mathbb{E}\Gamma -
-1)\lambda,\ \mathbb{E}N/\gamma\}]\,\OPT$, where $S$ is the Smith bound on GPU work plus memory area, $\Gamma\ge 1$
-the largest ratio $\rho_K/\rho_J$ over inverted pairs, and $N$ the largest total weight of inverted pairs seen by
-one task. As $\gamma\to\infty$, $\Gamma\to 1$ and $N\to 0$, recovering Theorem~\ref{thm:kv}.
+\begin{theorem}[performance of aging]
+Call a pair of tasks \emph{inverted} if aging serves them in the opposite order to Smith's rule. Let $\Gamma \ge 1$
+be the largest ratio $\rho_K/\rho_J$ over inverted pairs, and $N$ the largest total weight of the tasks inverted
+with a single task. Then
+\[\mathbb{E}\Big[\sum_J w_J C_J\Big] \le \Big[1 + \beta + 2\lambda + \min\big\{2(\mathbb{E}\Gamma - 1)\lambda,\
+\mathbb{E}N/\gamma\big\}\Big]\,\OPT .\]
+As $\gamma \to \infty$ there are no inversions, so $\Gamma = 1$, $N = 0$, and this is Theorem~\ref{thm:kv}.
 \end{theorem}
-\emph{Proof idea.} Multiply AG1 by $w_J$ and sum; apply AG3 in place of the Smith step of Theorem~\ref{thm:kv}; each
-inverted pair's excess $w_Jw_K(\rho_K - \rho_J)$ is at most $(\Gamma - 1)$ times its Smith term and, by the
-overtaking bound, at most $w_Jw_K(r_J - r_K)/\gamma$, which turns into release-date terms.
+\begin{proof}[Proof idea]
+Multiply the pathwise bound by $w_J$ and sum. In the proof of Theorem~\ref{thm:kv}, the resulting sum equals
+Smith's rule on $Z'$; under aging it exceeds it by $w_Jw_K(\rho_K - \rho_J)$ for each inverted pair. Each such
+excess is at most $(\Gamma - 1)$ times the pair's term in Smith's rule, and, because $K$ overtook $J$, at most
+$w_Jw_K(r_J - r_K)/\gamma$, which is bounded by the release-date part of the lower bound on $\OPT$.
+\end{proof}
 
-\begin{proposition}[AG5, no constant ratio for fixed $\gamma$]
-For every fixed $\gamma$ there is a family of instances (a backlog of $k$ large tasks at time 0, then $k^2$ small
-ones released just after the overtaking window closes) with $\mathrm{ALG}/\OPT \ge (2k+1)/(3(2\gamma+1)) - o(1)$.
-In particular, Theorem~\ref{thm:kv}'s bound does not hold verbatim for aging, nor with a $(1+1/\gamma)$ factor on
-the Smith term.
+\begin{proposition}[the extra term is necessary]
+For every fixed $\gamma$ and every $k$, there is an instance with $k$ large tasks at time 0 followed by $k^2$ small
+tasks, released just after the large ones can no longer be overtaken, on which aging is worse than $\OPT$ by a
+factor of at least $(2k+1)/(3(2\gamma+1)) - o(1)$. In particular, Theorem~\ref{thm:kv}'s bound does not hold for
+aging as stated, nor with an extra factor of $1 + 1/\gamma$.
 \end{proposition}
-All five results are checked exactly (rational arithmetic) on random instances: more than 10{,}000 (task,
-realization) checks of AG1, and 550 instance-$\gamma$ pairs for AG4.
 
-\section{Gittins index with a random number of nodes}
+\section{Gittins index with a random number of calls}
 \label{app:gittins}
 
-Details: \texttt{docs/stochastic\_theory\_ext.md} \S2 and \S2.1, \texttt{tests/test\_random\_node\_count.py}.
+Full statement and proof: \texttt{docs/stochastic\_theory\_ext.md}, Sections~2 and 2.1; exact checks in
+\texttt{tests/test\_random\_node\_count.py}.
 
-\textbf{Setting.} Chain tasks (LLM nodes in sequence; parallel tool calls become a single random delay) on $m$
-machines with release dates; node sizes random with discrete finite-support laws, independent across nodes and
-tasks; tool delays random and independent of sizes; the benchmark is the preemptive non-anticipatory optimum.
+\textbf{Setting.} Each task is a chain of calls on $m$ parallel machines with release dates (a fan-out's parallel
+searches become one random delay). The sizes of the calls are random, with finitely many possible values,
+independent across calls and tasks; tool delays are random and independent of the sizes. The benchmark is the best
+preemptive policy that knows the distributions but not the outcomes.
 
-\begin{theorem}[G]
-The policy that serves tasks by their Gittins index~\cite{gittins1979bandit}, over quanta ``the remaining work up
-to the end of the next $j$ nodes'', satisfies $C_J \le r_J + CP_J + \frac1m\sum_{K\ne J} V_{KJ}$ pathwise and
-$\mathbb{E}[\mathrm{ALG}] \le LB_{cp} + \mathrm{Gitt}_1/m \le 2\,\OPT$.
+\textbf{Gittins index.} For a task that has done some of its work, and for each $j$, consider running it for its
+next $j$ calls (or until it finishes). The Gittins index is the smallest value, over $j$, of the expected work done
+in that period divided by the probability that the task finishes within it. The policy runs the tasks with the
+smallest index.
+
+\begin{theorem}[Gittins policy for chains with random delays]
+The Gittins policy satisfies $\mathbb{E}[\sum_J w_J C_J] \le 2\,\OPT$.
 \end{theorem}
-This extends Megow and Vredeveld~\cite{megow2014tight} from single jobs to chains with random tool delays, and the
-proof follows theirs. \textbf{Random number of nodes.} If whether the task continues is revealed at the end of each
-node, the task is still a finite-state Markov work process, which is all the proof uses; so Theorem~G holds
-unchanged for self-terminating agents. Checked against a new exact preemptive dynamic program (worst ratio 1.06
-over 40 instances). Not covered: the engine with KV memory, a law learned online rather than known, and the
-client's restriction to quanta that end at call boundaries.
+The proof follows Megow and Vredeveld~\cite{megow2014tight}, who prove this for single jobs: as in
+Theorem~\ref{thm:nomem}, a pathwise bound on each completion time (here charging the work of other tasks through
+their Gittins indices) is combined with the critical-path lower bound and a single-machine bound, on which the
+Gittins policy is optimal. \textbf{Random number of calls.} If whether the agent makes another call is decided at the
+end of each call, the remaining work of a task is still a process with finitely many states whose future depends
+only on its current state, which is all the proof uses. The theorem therefore holds unchanged for self-terminating
+agents. We checked it against a new exact dynamic program for the optimal policy (worst ratio 1.06 over 40
+instances). It does not cover KV memory, a distribution that is learned online rather than known, or our client's
+restriction to periods that end at call boundaries.
 
 \section{Lower bound on $\OPT$ from run logs}
 \label{app:lb}
 
-\texttt{scripts/opt\_ratio.py}; \texttt{results/opt\_ratio/README.md}. The bound is the maximum of four valid
-lower bounds on $\mathbb{E}[\OPT]$ for $\sum_J C_J$: (i)~each task's critical path, $\sum_J (r_J +
-\mathbb{E}[CP^0_J])$, with node lengths $\alpha q^0_y + (a+c)X_y$ plus expected tool delays along the chain;
-(ii)~SRPT on GPU work $\sigma$; (iii)~SRPT on memory area $A/M$; (iv)~half the Smith bound on $\sigma + A/M$. The
-critical path binds in every seed. Because per-call token counts and realized delays were not logged, the bound
-uses conservative counts (the minimum over configurations of each logged count); only 0--2\% of tasks finished
-below their own critical-path bound, consistent with a valid bound in expectation.
+The script \texttt{scripts/opt\_ratio.py} computes, for each run, the maximum of four lower bounds on
+$\mathbb{E}[\sum_J C_J]$ under $\OPT$: (i) each task's release time plus its expected critical path, with each call
+taking at least $\alpha$ times its new prompt tokens plus $(a + c)$ per output token, plus the expected tool delays
+along the chain; (ii) shortest-remaining-time-first on GPU work alone; (iii) the same on memory-time area divided by
+$M$; and (iv) half of Smith's rule on GPU work plus area. The critical-path bound is the largest in every seed.
+Because per-call token counts and realized tool delays were not logged, the bound uses the smallest value of each
+logged count over all policies of the same seed, which keeps it valid but loose; only 0--2\% of tasks finished
+faster than their own critical-path bound, as expected of a bound that holds on average.
 
-\section{Configurations}
+\section{Configuration names}
 \label{app:configs}
 
-\begin{center}
-\footnotesize
-\resizebox{\textwidth}{!}{%
-\begin{tabular}{@{}llll@{}}
-\toprule
-Config & Priority rule (client) & Admission (plug-in) & Notes \\
-\midrule
-C0a & request FCFS & stock & vLLM default \\
-C0b & $Z'$ (\texttt{zprime}) & stock & on self-terminating agents, $Z'$ at the 8-search cap \\
-C1 & task FCFS + KV pinned with TTL & stock & Continuum-like \\
-C1s & task FCFS (\texttt{task\_fcfs}) & stock & Continuum's order without pins \\
-C2s & least attained service (\texttt{plas}) & stock & Autellix-like \\
-C2ps & memory-time area (\texttt{area}) & stock & LAMPS-like \\
-C8 & GPU work only (\texttt{gpu\_work}) & stock & $Z'$ without the memory and kick terms \\
-C9 & \texttt{zprime\_nokick} & stock & $Z'$ without the kick term \\
-A1--A8 & $r_J + \gamma Z'_J/w_J$ (\texttt{zprime\_age}) & stock & aging \\
-C3 & $Z'$ & prefix + kicks & Theorem~\ref{thm:kv}'s admission \\
-C3x, C0bx & as C3, C0b & as C3, C0b & plus CPU KV offload: \texttt{--kv-offloading-backend native --kv-offloading-size 16} \\
-Pz, Pg, Po & expected remaining $Z'$, Gittins, oracle length & stock & self-terminating agents \\
-Pa4--Pa16 & $r_J + \kappa\cdot$Pz (\texttt{zpred\_age}) & stock & aging on the predictor \\
-\bottomrule
-\end{tabular}}
-\end{center}
-
-\section{Where things are}
-\label{app:files}
+The run logs and \texttt{scripts/cd\_configs.json} use short codes.
 
 \begin{center}
-\footnotesize
-\begin{tabular}{@{}lp{0.45\textwidth}@{}}
+\small
+\begin{tabular}{ll}
 \toprule
-Path & Contents \\
+Name in this report & Code \\
 \midrule
-\texttt{src/codesign/client.py} & All priority rules \\
-\texttt{src/codesign/vllm\_sched.py} & vLLM scheduler plug-in \\
-\texttt{src/deadline\_agent/} & Agent runtime, search tool, delay model \\
-\texttt{scripts/cd\_configs.json} & Configurations \\
-\texttt{scripts/cd\_sweep.sh} & Experiment runner \\
-\texttt{scripts/analyze\_sweep\_a.py} (and \texttt{analyze\_p3.py}) & Paired bootstrap tables \\
-\texttt{scripts/opt\_ratio.py} & Lower bound on $\OPT$ from logs \\
-\texttt{report/make\_progress\_figs.py} & Figures of this report, from the raw logs \\
-\texttt{report/figs/progress\_fig\_data.json} & Every number plotted (means, CIs, task counts) \\
-\texttt{docs/experiment\_plan.md} \S8 & Full log of every run, number and caveat \\
-\texttt{docs/aging\_theory.md} & Aging proofs \\
-\texttt{docs/stochastic\_theory\_ext.md} & Gittins / random-length proofs \\
-\texttt{results/} (git-ignored) & Raw per-task logs \\
+vLLM, Continuum-like, task FCFS & C0a, C1, C1s \\
+Autellix-like, LAMPS-like & C2s, C2ps \\
+Ours; without kick term; GPU work only & C0b, C9, C8 \\
+Ours + aging ($\gamma = 1, 2, 4, 8$) & A1, A2, A4, A8 \\
+Ours + full admission; + CPU offload; ours + CPU offload & C3, C3x, C0bx \\
+Predictor; Gittins index; oracle & Pz, Pg, Po \\
+Predictor + aging ($\kappa = 4, 8, 16$) & Pa4, Pa8, Pa16 \\
 \bottomrule
 \end{tabular}
 \end{center}
